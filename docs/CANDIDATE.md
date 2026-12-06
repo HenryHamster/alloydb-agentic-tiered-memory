@@ -6,8 +6,11 @@ text-embedding-005 uses a regional endpoint. Apply schemas 004, 005 and 006. Ena
 Discovery Engine and grant the AlloyDB service agent `roles/discoveryengine.viewer`
 for `ai.rank`; the database AI query engine flag must already be enabled.
 
-Retain commits synchronously. Observations and Reflect run once at an explicit
-session boundary. A scheduled job can call `maintain`; no scheduler is created.
+Retain commits synchronously. `finish_session(scope)` builds observations at an explicit
+session boundary. It also runs Reflect when the system is built with `reflect=True`;
+background Reflect maintenance is off by default. A scheduled job can call `maintain`,
+which respects the same setting; no scheduler is created. This setting does not disable
+Recall's use of existing tiers, macros, or access metadata.
 Recall searches hot rows first, expands through warm/archive until three reranked
 hits survive the score floor, then packs context and records access. Without a
 reranker it searches all tiers. Consolidated originals are hidden; unresolved

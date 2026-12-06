@@ -10,8 +10,9 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import combinations
 
-from reflect.generation import StructuredGenerator, generate_object, require_text
+from reflect.generation import StructuredGenerator, format_timestamp, generate_object, require_text
 from reflect.graph import components
 from reflect.models import (
     Candidate,
@@ -21,6 +22,7 @@ from reflect.models import (
     Judgment,
     Tier,
     Verdict,
+    visibility_domain,
 )
 from retain.models import (
     EntityRole,
@@ -45,11 +47,7 @@ class ConsolidationConfig:
 def domain_key(fact: MemoryFact) -> tuple:
     """Visibility domain (user, visibility, project_id | session_id | None). Facts are only
     merged, superseded or clustered within one domain."""
-    if fact.visibility == Visibility.PROJECT:
-        return (fact.scope.user_id, fact.visibility, fact.scope.project_id)
-    if fact.visibility == Visibility.SESSION:
-        return (fact.scope.user_id, fact.visibility, fact.scope.session_id)
-    return (fact.scope.user_id, fact.visibility, None)
+    return visibility_domain(fact.scope, fact.visibility)
 
 
 def domain_scope(fact: MemoryFact) -> Scope:
@@ -191,9 +189,6 @@ class LLMConflictJudge:
 
 
 def _groups_payload(candidates, facts):
-    def when(value):
-        return value.isoformat() if value is not None else None
-
     return [
         {
             "group": index,
@@ -204,9 +199,9 @@ def _groups_payload(candidates, facts):
                     "evidence": fact.evidence,
                     "speaker": fact.speaker.value,
                     "claim_type": fact.claim_type.value,
-                    "occurred_at": when(fact.occurred_at),
-                    "valid_from": when(fact.valid_from),
-                    "recorded_at": when(fact.recorded_at),
+                    "occurred_at": format_timestamp(fact.occurred_at),
+                    "valid_from": format_timestamp(fact.valid_from),
+                    "recorded_at": format_timestamp(fact.recorded_at),
                     "source_episode_id": fact.source_episode_id,
                 }
                 for fact in sorted((facts[i] for i in candidate.fact_ids), key=time_order)
@@ -371,11 +366,11 @@ def resolve(
                 links.append(MemoryLink(newest.fact_id, old.fact_id, Relation.SUPERSEDES))
 
         elif verdict == Verdict.CONFLICT:
+            sorted_ids = sorted(ids)
             new_pairs = []
-            for index, left in enumerate(sorted(ids)):
-                for right in sorted(ids)[index + 1 :]:
-                    if right not in current(left).conflicts_with:
-                        new_pairs.append((left, right))
+            for left, right in combinations(sorted_ids, 2):
+                if right not in current(left).conflicts_with:
+                    new_pairs.append((left, right))
             if not new_pairs:
                 continue
             partners: dict[str, set[str]] = defaultdict(set)
@@ -394,9 +389,9 @@ def resolve(
                 user_id = ordered[0].scope.user_id
                 reviews.append(
                     ConflictReview(
-                        stable_id("conflict_review", user_id, *sorted(ids)),
+                        stable_id("conflict_review", user_id, *sorted_ids),
                         user_id,
-                        tuple(sorted(ids)),
+                        tuple(sorted_ids),
                         judgment.reason or "Incompatible claims with no time order",
                     )
                 )
