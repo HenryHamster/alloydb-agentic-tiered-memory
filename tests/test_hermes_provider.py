@@ -1,0 +1,86 @@
+"""Hermes provider: turns are posted, kept on disk when the service is down, and resent."""
+
+import importlib.util
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location(
+    "hermes_tiered_memory",
+    Path(__file__).resolve().parent.parent / "clients" / "hermes" / "tiered_memory" / "__init__.py",
+)
+plugin = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(plugin)
+
+
+@pytest.fixture
+def server():
+    received = []
+    state = {"up": True}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if not state["up"]:
+                self.send_response(503)
+                self.end_headers()
+                return
+            received.append((self.path, self.headers.get("Authorization"), body))
+            reply = {"queued": len(body.get("turns", []))} if self.path.endswith("/turns") else {
+                "context": "[LONG-TERM MEMORY]\nx", "memories_found": 1, "memory": "m"}
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_port}", received, state
+    httpd.shutdown()
+
+
+def provider(monkeypatch, tmp_path, url, **init):
+    monkeypatch.setenv("MEMORY_SERVICE_URL", url)
+    monkeypatch.setenv("MEMORY_NAME", "Henry")
+    monkeypatch.setenv("MEMORY_SERVICE_TOKEN", "tok")
+    p = plugin.TieredMemoryProvider()
+    assert p.is_available()
+    assert {s["name"] for s in p.get_tool_schemas()} == {"memory_recall", "memory_get_episode"}
+    p.initialize("s1", hermes_home=str(tmp_path), platform="cli", **init)
+    return p
+
+
+def test_turns_are_sent_spooled_when_down_and_resent(server, monkeypatch, tmp_path):
+    url, received, state = server
+    p = provider(monkeypatch, tmp_path, url)
+    p.sync_turn("We picked Omni", "Noted")
+    path, auth, body = received[-1]
+    assert path == "/v1/memories/henry/turns" and auth == "Bearer tok"
+    assert body["client"] == "hermes" and body["session_id"] == "s1"
+    assert body["turns"][0]["user"] == "We picked Omni" and body["turns"][0]["id"].startswith("s1:")
+
+    state["up"] = False
+    p.sync_turn("second", "reply 2")
+    assert (tmp_path / "tiered_memory_pending.jsonl").exists()
+    state["up"] = True
+    p.sync_turn("third", "reply 3")
+    assert [t["user"] for t in received[-1][2]["turns"]] == ["second", "third"]
+    assert not (tmp_path / "tiered_memory_pending.jsonl").exists()
+
+
+def test_recall_tool_and_no_writes_from_cron(server, monkeypatch, tmp_path):
+    url, received, _ = server
+    p = provider(monkeypatch, tmp_path, url, agent_context="cron")
+    p.sync_turn("cron prompt", "cron reply")
+    assert received == []
+    out = json.loads(p.handle_tool_call("memory_recall", {"query": "db?", "queries": ["database"], "time_range": ""}))
+    assert out["memories_found"] == 1
+    assert received[-1][2] == {"query": "db?", "queries": ["database"], "session_id": "s1"}
+    assert p.prefetch("anything") == ""
