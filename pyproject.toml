@@ -14,12 +14,13 @@ dependencies = [
     "google-genai>=1,<3",
     "google-auth>=2,<3",
     "psycopg2-binary>=2.9,<3",
-    "redis>=5,<8",
 ]
 
 [project.optional-dependencies]
 adk = ["google-adk>=1,<3"]
 mcp = ["mcp>=1.2,<2"]
+# The original codelab modules (valkey_buffer, enterprise_engine, ...) need Valkey.
+codelab = ["redis>=5,<8"]
 anthropic = ["anthropic>=1,<2"]
 openai = ["openai>=2,<3"]
 dev = ["pytest>=8,<10", "ruff>=0.9,<1"]
@@ -33,7 +34,7 @@ packages = ["recall", "reflect", "retain", "shared", "devtools"]
 py-modules = [
     "db_clients", "valkey_buffer", "async_worker", "hybrid_retriever",
     "agent_orchestrator", "enterprise_engine", "adk_memory_provider",
-    "adk_memory_tools", "adk_guardrails", "turn_context",
+    "adk_memory_tools", "adk_guardrails",
     "tiered_memory", "mcp_server",
 ]
 

@@ -1,4 +1,5 @@
-"""Offline checks of the Valkey sliding window and how it feeds Recall."""
+"""Offline checks of the codelab Valkey sliding window (legacy baseline; the memory system no
+longer uses it)."""
 
 import json
 from datetime import timedelta
@@ -6,11 +7,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import redis
-from recall_fixtures import NOW, SCOPE, Memories
+from recall_fixtures import NOW
 from test_offline import MemoryValkey
 
-from retain import Scope
-from turn_context import MIN_RECALL_TOKENS, build_turn_context
 from valkey_buffer import (
     IN_MEMORY_VALKEY_FALLBACK,
     SessionBuffer,
@@ -118,55 +117,3 @@ def test_turns_stored_before_round_ids_still_load():
     assert get_session_context_buffer(store, "s")["recent_turns"] == [
         {"role": "user", "content": "old"}
     ]
-
-
-def test_recall_skips_memories_from_rounds_still_in_the_window():
-    buffer, memories = SessionBuffer(MemoryValkey(), summarizer()), Memories()
-    round_id = buffer.append(SCOPE.session_id, "We picked Postgres", "Noted", at=NOW)
-    in_window = memories.fact("The team picked Postgres", episode_id=round_id)
-    older = memories.fact("The team evaluated Postgres last year", episode_id="older-round")
-
-    context = build_turn_context(buffer, memories.recaller(), SCOPE, "Postgres", query_time=NOW)
-    found = [item.memory.id for item in context.recall.items]
-    assert older.fact_id in found and in_window.fact_id not in found
-
-
-def test_window_is_charged_to_the_budget_before_recall():
-    buffer, memories = SessionBuffer(MemoryValkey(), summarizer()), Memories()
-    buffer.append(SCOPE.session_id, "x" * 400, "y" * 400, at=NOW)
-    memories.fact("Something worth remembering")
-    recaller = memories.recaller()
-
-    context = build_turn_context(buffer, recaller, SCOPE, "q", query_time=NOW, max_tokens=1000)
-    assert context.window_tokens > 0
-    assert context.recall_budget == 1000 - context.window_tokens
-    assert context.recall.max_tokens == context.recall_budget
-
-    tight = build_turn_context(buffer, recaller, SCOPE, "q", query_time=NOW, max_tokens=10)
-    assert tight.recall_budget == MIN_RECALL_TOKENS
-
-
-def test_new_session_carries_the_previous_summary():
-    buffer = SessionBuffer(MemoryValkey(), summarizer("old goals"), trigger_limit=1, window_size=0)
-    buffer.append("prev", "a", "b")
-    buffer.append("prev", "c", "d")
-
-    context = build_turn_context(
-        buffer,
-        Memories().recaller(),
-        Scope(SCOPE.user_id, None, "new"),
-        "q",
-        prev_session_id="prev",
-        query_time=NOW,
-    )
-    assert "old goals" in context.summary and "old goals" in context.format()
-
-
-def test_recall_failure_leaves_the_window_context():
-    buffer, memories = SessionBuffer(MemoryValkey(), summarizer()), Memories()
-    buffer.append(SCOPE.session_id, "hello", "hi", at=NOW)
-    memories.store.search = MagicMock(side_effect=RuntimeError("db down"))
-
-    context = build_turn_context(buffer, memories.recaller(), SCOPE, "q")
-    assert context.recall is None
-    assert "hello" in context.format()

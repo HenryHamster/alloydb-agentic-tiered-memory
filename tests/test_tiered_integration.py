@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 from recall_fixtures import NOW, SCOPE, Memories, embed
-from test_offline import MemoryValkey
 from test_recall_alloydb import FakeConnection, queries
 from test_reflect import (
     OTHER_ENTITY,
@@ -35,7 +34,6 @@ from reflect.store import InMemoryReflectStore
 from retain import Scope
 from retain.extraction import GeminiFactExtractor
 from tiered_memory import ANSWER_RULES, EXACT_VALUES_RULE, MESSAGE_RULE, TieredMemory
-from valkey_buffer import SessionBuffer
 
 
 def test_reflected_macro_and_merged_fact_reach_recall_without_original_duplicates():
@@ -104,7 +102,6 @@ def answering_system():
         retainer=Mock(),
         recaller=recaller,
         reflector=Mock(),
-        buffer=SessionBuffer(MemoryValkey(), lambda p: "summary", strict=True),
         generate=lambda prompt: prompts.append(prompt) or "answer",
     )
     return system, recaller, prompts
@@ -149,12 +146,10 @@ def test_candidate_writes_share_round_id_and_retention_failure_is_visible():
         retainer=retainer,
         recaller=Mock(),
         reflector=Mock(),
-        buffer=SessionBuffer(MemoryValkey(), lambda p: "summary", strict=True),
         generate=lambda p: "answer",
     )
     system.record_turn(SCOPE, "question", "answer", timestamp=NOW, episode_id="stable-id")
     assert retainer.retain_turn.call_args.kwargs["episode_id"] == "stable-id"
-    assert system.buffer.read(SCOPE.session_id).round_ids == ["stable-id"]
     retainer.retain_turn.side_effect = RuntimeError("storage unavailable")
     with pytest.raises(RuntimeError, match="storage unavailable"):
         system.record_turn(SCOPE, "next", "reply")

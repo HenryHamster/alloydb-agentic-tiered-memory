@@ -85,7 +85,7 @@ def preparation_source(source):
         for p in (source / folder).glob("**/*")
         if p.is_file() and p.suffix in {".py", ".sql"}
     ]
-    paths += [source / "tiered_memory.py", source / "valkey_buffer.py"]
+    paths += [source / "tiered_memory.py"]
     import hashlib
 
     return {
@@ -188,8 +188,7 @@ class CloudBackend:
     def __init__(self, config, cache, models, source, clock, run_id, *, local=False):
         from google.auth import compute_engine
 
-        from db_clients import get_db_connection, get_valkey_client
-        from devtools.state import PrefixedValkey
+        from db_clients import get_db_connection
 
         self.connect = (
             get_db_connection
@@ -201,8 +200,6 @@ class CloudBackend:
         if local and provider != "gemini":
             # The request cache and metering understand Gemini calls only.
             raise ValueError("The dev runner supports LLM_PROVIDER=gemini only")
-        self.valkey = PrefixedValkey(get_valkey_client(), run_id)
-        self.valkey.client.ping()
         self.cache, self.models, self.source, self.clock = cache, models, source, clock
         self.model = config.get("model", DEFAULT_MODEL)
         self.retain = config.get("retain", {})
@@ -218,7 +215,6 @@ class CloudBackend:
         client = SimpleNamespace(models=self.models)
         system = build_memory_system(
             lambda: CachedConnection(schema.connection(), self.cache),
-            self.valkey,
             client,
             client,
             model=self.model,
@@ -230,7 +226,7 @@ class CloudBackend:
         return system
 
     def close(self):
-        self.valkey.close()
+        pass
 
 
 def run_job(
@@ -416,7 +412,7 @@ def main(argv=None):
         if job["config"]["project"] != vm["project"]:
             parser.error("Job project differs from this VM's configured development project")
         job["config"] = {k: vm[k] for k in ("project", "region", "generation_location")}
-        for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "VALKEY_HOST", "VALKEY_PORT"):
+        for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER"):
             os.environ[key] = str(vm[key])
         credentials = compute_engine.Credentials()
         backend_factory = CloudBackend

@@ -15,7 +15,6 @@ from unittest.mock import Mock
 import psycopg2
 import pytest
 from google.genai import types
-from test_offline import MemoryValkey
 
 from devtools import bootstrap, files, worker
 from devtools.bootstrap import extract_bundle
@@ -28,7 +27,7 @@ from devtools.cache import (
 )
 from devtools.cli import collect_archive
 from devtools.files import read_json, save_json
-from devtools.state import PrefixedValkey, RunSchema
+from devtools.state import RunSchema
 from devtools.worker import apply_retain_options, run_job, validate_retain_options
 from recall import InMemoryRecallStore, Recaller
 from reflect import Reflector
@@ -46,7 +45,6 @@ from retain.store import InMemoryRetainStore
 from shared.llm import GeminiGenerator, GeminiStructuredGenerator
 from tests.extraction_requests import sent_chunks
 from tiered_memory import TieredMemory, build_memory_system
-from valkey_buffer import SessionBuffer
 
 SOURCE = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("DEV_TEST_DSN")
@@ -236,9 +234,6 @@ class MemoryBackend:
         self.cache, self.models, self.clock = cache, models, clock
         self.retain = config.get("retain", {})
         self.schemas = []
-        storage = MemoryValkey()
-        storage.close = lambda: None
-        self.valkey = PrefixedValkey(storage, run_id)
 
     def schema(self):
         schema = MemorySchema()
@@ -291,13 +286,11 @@ class MemoryBackend:
             retainer=retainer,
             reflector=reflector,
             recaller=recaller,
-            buffer=SessionBuffer(self.valkey, generate, strict=True),
             generate=generate,
         )
 
     def close(self):
-        self.valkey.close()
-        assert not self.valkey.client.values
+        pass
         assert not any(s.created for s in self.schemas)
 
 
@@ -550,7 +543,7 @@ def execute(tmp_path, request, output="run", fixture=None, source=SOURCE):
 def test_changed_retain_source_reexecutes_pipeline_but_reuses_identical_provider_requests(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    for name in ("tiered_memory.py", "valkey_buffer.py"):
+    for name in ("tiered_memory.py",):
         (source / name).write_text("source version 1")
     first, fixture = execute(tmp_path, job(), source=source)
     assert first["status"] == "completed"
@@ -596,7 +589,6 @@ class PostgresBackend:
         client = SimpleNamespace(models=self.models)
         system = build_memory_system(
             lambda: CachedConnection(schema.connection(), self.cache),
-            MemoryValkey(),
             client,
             client,
         )

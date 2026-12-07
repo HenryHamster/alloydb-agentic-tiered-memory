@@ -661,7 +661,6 @@ def test_mcp_wires_selected_generation_with_the_existing_google_retrieval(monkey
 
 
 def test_memory_system_routes_generation_to_injected_provider():
-    from test_offline import MemoryValkey
     from test_retain_extraction import chunks, fact_row
 
     from recall import InMemoryRecallStore
@@ -673,7 +672,6 @@ def test_memory_system_routes_generation_to_injected_provider():
     provider.generate_text.side_effect = [
         '{"sub_queries":["query"],"time_window":null,"refers_back":false,"list":false}',
         "answer",
-        "summary",
     ]
     provider.generate_json.side_effect = [[fact_row()], [], {"summary": "", "fact_ids": []}]
     embedding = Mock()
@@ -681,17 +679,11 @@ def test_memory_system_routes_generation_to_injected_provider():
         embeddings=[Response(values=[1.0] * 768)]
     )
     connect = Mock(side_effect=AssertionError("an offline test must not connect to AlloyDB"))
-    system = build_memory_system(
-        connect, MemoryValkey(), provider=provider, embedding_client=embedding
-    )
+    system = build_memory_system(connect, provider=provider, embedding_client=embedding)
     system.recaller.store = InMemoryRecallStore(InMemoryRetainStore())
     scope = Scope("reader", session_id="session")
     assert system.answer(scope, "query", record=False).text == "answer"
 
-    system.buffer.trigger_limit = system.buffer.window_size = 1
-    system.buffer.append("session", "first", "answer")
-    system.buffer.append("session", "second", "answer")
-    assert system.buffer.read("session").summary == "summary"
 
     assert len(system.retainer.extractor.extract(chunks())) == 1
     assert system.retainer.classifier._generate("supersession") == []

@@ -90,14 +90,18 @@ class Recaller:
         include_invalid: bool = False,
         decompose: bool = True,
         exclude_episode_ids: Sequence[str] = (),
+        plan: QueryPlan | None = None,
     ) -> RecallResult:
         """Finds stored evidence for `query` that `scope` may read.
 
         min_relevance applies to reranker scores only; fused ranks are not calibrated
         relevance, so unreranked results are never abstained on score.
 
-        exclude_episode_ids are rounds the caller already shows verbatim (the Valkey sliding
-        window); memories drawn from them are dropped before reranking.
+        exclude_episode_ids are rounds the caller already shows verbatim; memories drawn
+        from them are dropped before reranking.
+
+        `plan` is a query analysis the calling agent already did (see query.agent_plan): its
+        sub-queries, date window and list flag are used as given and no model is called.
         """
         # Normalise inputs and fix the reference time; depth sets the candidate pool size.
         depth = RecallDepth.parse(depth)
@@ -117,15 +121,16 @@ class Recaller:
 
         # Resolve "last week"-style phrases to a date window and split compound questions.
         with tracer.stage("analyze_query") as stage:
-            plan = analyze_query(
-                query,
-                as_of,
-                temporal_window,
-                decompose,
-                self.generate,
-                config.max_sub_queries,
-                strict=self.strict,
-            )
+            if plan is None:
+                plan = analyze_query(
+                    query,
+                    as_of,
+                    temporal_window,
+                    decompose,
+                    self.generate,
+                    config.max_sub_queries,
+                    strict=self.strict,
+                )
             stage.count = len(plan.sub_queries)
             stage.detail = {
                 "window_source": plan.window_source,
@@ -438,8 +443,12 @@ def build_recaller(
     strict: bool = False,
     config: RecallConfig = RecallConfig(),
     generate: Generate | None = None,
+    analyze: bool = True,
 ):
-    """Wire the SQL store, Google embeddings, the configured ranking mode and text generation."""
+    """Wire the SQL store, Google embeddings, the configured ranking mode and text generation.
+
+    analyze=False builds a Recaller that never calls a model: the calling agent supplies the
+    query analysis (query.agent_plan), and the rule-based date parser is the only fallback."""
     from recall.alloydb_store import AlloyDBRecallStore
     from recall.reranker import AlloyDBReranker
     from retain.embeddings import GeminiEmbedder
@@ -449,7 +458,9 @@ def build_recaller(
         embedding_client = genai_client
     if embedding_client is None:
         raise ValueError("Recall requires a Google embedding client")
-    if generate is None:
+    if not analyze:
+        generate = None
+    elif generate is None:
         if genai_client is None:
             raise ValueError("Recall requires a text generator or a Gemini client")
         generate = GeminiGenerator(genai_client)

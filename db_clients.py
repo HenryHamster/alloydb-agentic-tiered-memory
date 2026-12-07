@@ -2,10 +2,10 @@ import os
 
 import google.auth
 import psycopg2
-import redis
 from google.auth.transport.requests import Request
 
-# Initialize database & Valkey connection clients from environment variables
+# Database connection settings from environment variables. Valkey is used only by the
+# original codelab modules kept for baseline comparisons (install the `codelab` extra).
 DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
 DB_PORT = os.getenv("DB_PORT", "5432")
 DB_NAME = os.getenv("DB_NAME", "postgres")
@@ -57,6 +57,8 @@ def _connect_postgres(dsn, password):
 
 
 def get_valkey_client():
+    import redis  # codelab extra; the memory system itself has no Valkey
+
     return redis.Redis(
         host=VALKEY_HOST, port=VALKEY_PORT, db=0, socket_timeout=5.0, socket_connect_timeout=5.0
     )

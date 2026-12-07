@@ -530,8 +530,17 @@ def build_retainer(
     config: RetainConfig = RetainConfig(),
     model: str = DEFAULT_MODEL,
     provider: LLMProvider | None = None,
+    conversation_only: bool = False,
+    maintenance_provider: LLMProvider | None = None,
+    maintenance_thinking: str | None = "low",
+    max_observation_groups: int | None = None,
 ):
-    """Wire AlloyDB, Google embeddings, and the selected generation provider."""
+    """Wire AlloyDB, Google embeddings, and the selected generation provider.
+
+    conversation_only is for chat clients that send only user and assistant text (Claude
+    Code, Hermes): no tool-result facts or round links. maintenance_provider (a cheaper model)
+    builds observations, with `maintenance_thinking` and at most `max_observation_groups`
+    model calls per run."""
     from retain.alloydb_store import AlloyDBRetainStore
     from retain.embeddings import GeminiEmbedder
     from retain.entities import FuzzyEntityResolver
@@ -556,15 +565,21 @@ def build_retainer(
             model=model,
             provider=provider,
             thinking_level="low",
-            tool_result_facts=True,
-            link_rounds=True,
+            tool_result_facts=not conversation_only,
+            link_rounds=not conversation_only,
         ),
         entity_resolver=FuzzyEntityResolver(store),
         embedder=embedder,
         linker=StoreLinker(store),
         classifier=GeminiSupersedeClassifier(genai_client, store, model=model, provider=provider),
         observation_builder=GeminiObservationBuilder(
-            genai_client, store, embedder, model=model, provider=provider
+            genai_client,
+            store,
+            embedder,
+            model=getattr(maintenance_provider, "model", model),
+            provider=maintenance_provider or provider,
+            thinking_level=maintenance_thinking,
+            max_groups=max_observation_groups,
         ),
         config=config,
     )

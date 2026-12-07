@@ -16,6 +16,9 @@ from pathlib import Path
 # USD per million tokens: (input, output including thinking).
 PRICES = {
     "gemini-3.5-flash": (1.5, 9.0),
+    # List price not confirmed from an official page on 2026-12-07 (third parties quote
+    # 0.30/2.50); metered at a deliberately high rate so budgets stay conservative.
+    "gemini-3.5-flash-lite": (1.0, 6.0),
     "gemini-3.8-flash": (1.5, 7.5),
     "gemini-4-hydrogen": (1.5, 7.5),
 }

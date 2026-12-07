@@ -247,7 +247,7 @@ def main():
 
     from google import genai
 
-    from db_clients import get_db_connection, get_valkey_client
+    from db_clients import get_db_connection
 
     with (a.ledger / ".candidate.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -299,7 +299,6 @@ def main():
         metered = SimpleNamespace(models=Models(generation, embedding, ledger))
         system = build_memory_system(
             lambda: RankConnection(get_db_connection(), ledger),
-            get_valkey_client(),
             metered,
             metered,
             strict=True,

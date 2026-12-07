@@ -41,6 +41,7 @@ class GeminiObservationBuilder:
         min_facts=3,
         thinking_level="low",
         provider: LLMProvider | None = None,
+        max_groups: int | None = None,
     ):
         if min_facts < 2:
             raise ValueError("Observations require at least two supporting facts")
@@ -55,6 +56,9 @@ class GeminiObservationBuilder:
         )
         self.min_facts = min_facts
         self.thinking_level = thinking_level
+        # Model calls per consolidate run. Groups with the most new facts go first; the rest
+        # keep their current observation and wait for the next run. None is unbounded.
+        self.max_groups = max_groups
 
     def consolidate(
         self, reader: Scope, skip_entity_ids: frozenset[str] = frozenset()
@@ -83,14 +87,26 @@ class GeminiObservationBuilder:
                     _group_key(observation.scope, observation.visibility, observation.entity_id)
                 ].append(observation)
 
+        def unseen(item):
+            key, group = item
+            current = [o for o in history.get(key, []) if o.valid_to is None]
+            known = set(current[0].fact_ids) if current else set()
+            return len({fact.fact_id for fact in group} - known)
+
+        ordered = sorted(groups.items(), key=lambda row: row[0][2])
+        if self.max_groups is not None:
+            ordered.sort(key=unseen, reverse=True)  # stable: ties keep entity order
         pending = []
         closing = {}
         active_ids = set()
-        for (scope, visibility, entity_id), group in sorted(
-            groups.items(), key=lambda row: row[0][2]
-        ):
+        summaries = 0
+        for (scope, visibility, entity_id), group in ordered:
             facts = list({fact.fact_id: fact for fact in group}.values())
             if len(facts) < self.min_facts:
+                continue
+            if self.max_groups is not None and summaries >= self.max_groups:
+                # Over budget: keep this group's current observation for the next run.
+                active_ids.add((scope, visibility, entity_id))
                 continue
             facts.sort(key=lambda fact: fact.fact_id)
             fact_ids = tuple(fact.fact_id for fact in facts)
@@ -106,6 +122,7 @@ class GeminiObservationBuilder:
             added = (
                 [] if previous is None else [f for f in facts if f.fact_id not in previous.fact_ids]
             )
+            summaries += 1
             if added and set(previous.fact_ids) <= set(fact_ids):
                 # Only new facts: update the previous summary instead of re-reading every fact.
                 summary = self._summarize(added, previous=previous.text)
