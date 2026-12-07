@@ -7,6 +7,7 @@ import os
 import time
 import uuid
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from devtools.inputs import (
     validate_history,
     validate_questions,
 )
+from recall.config import RecallConfig
 from shared.llm import DEFAULT_MODEL
 
 
@@ -183,14 +185,18 @@ def ingest(system, history, logical, clock, usage, output):
 
 
 class CloudBackend:
-    def __init__(self, config, cache, models, source, clock, run_id):
+    def __init__(self, config, cache, models, source, clock, run_id, *, local=False):
         from google.auth import compute_engine
 
         from db_clients import get_db_connection, get_valkey_client
         from devtools.state import PrefixedValkey
 
-        self.credentials = compute_engine.Credentials()
-        self.connect = lambda: get_db_connection(credentials=self.credentials)
+        self.connect = (
+            get_db_connection
+            if local
+            else partial(get_db_connection, credentials=compute_engine.Credentials())
+        )
+        self.recall_config = RecallConfig.from_env() if local else RecallConfig()
         self.valkey = PrefixedValkey(get_valkey_client(), run_id)
         self.valkey.client.ping()
         self.cache, self.models, self.source, self.clock = cache, models, source, clock
@@ -212,6 +218,7 @@ class CloudBackend:
             client,
             client,
             model=self.model,
+            recall_config=self.recall_config,
         )
         for component in (system.retainer, system.reflector, system.recaller):
             component.clock = lambda: self.clock
@@ -382,36 +389,60 @@ def main(argv=None):
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--vm-config", type=Path, default=Path("/etc/tiered-dev/config.json"))
+    parser.add_argument("--local", action="store_true", help="Use local services and host ADC")
     args = parser.parse_args(argv)
-    job, vm = read_json(args.job), read_json(args.vm_config)
-    # Network destinations and database identity are trusted VM configuration, never job input.
-    if job["config"]["project"] != vm["project"]:
-        parser.error("Job project differs from this VM's configured development project")
-    job["config"] = {k: vm[k] for k in ("project", "region", "generation_location")}
-    for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "VALKEY_HOST", "VALKEY_PORT"):
-        os.environ[key] = str(vm[key])
+    job = read_json(args.job)
     from google import genai
     from google.auth import compute_engine
 
-    credentials = compute_engine.Credentials()
+    # Connection settings come from the local shell or trusted VM config, never job input.
+    if args.local:
+        project = os.getenv("PROJECT_ID")
+        if not project:
+            parser.error("--local requires PROJECT_ID")
+        job["config"] = {
+            "project": project,
+            "region": os.getenv("REGION", "us-east1"),
+            "generation_location": os.getenv("GENAI_LOCATION", "global"),
+        }
+        credentials = None
+        backend_factory = partial(CloudBackend, local=True)
+    else:
+        vm = read_json(args.vm_config)
+        if job["config"]["project"] != vm["project"]:
+            parser.error("Job project differs from this VM's configured development project")
+        job["config"] = {k: vm[k] for k in ("project", "region", "generation_location")}
+        for key in ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "VALKEY_HOST", "VALKEY_PORT"):
+            os.environ[key] = str(vm[key])
+        credentials = compute_engine.Credentials()
+        backend_factory = CloudBackend
+    config = job["config"]
     # One SDK attempt per recorded call; adapter retries get separate usage receipts.
     options = {"timeout": 90000, "retry_options": {"attempts": 1}}
     generation = genai.Client(
         vertexai=True,
-        project=vm["project"],
-        location=vm["generation_location"],
+        project=config["project"],
+        location=config["generation_location"],
         credentials=credentials,
         http_options=options,
     )
     embedding = genai.Client(
         vertexai=True,
-        project=vm["project"],
-        location=vm["region"],
+        project=config["project"],
+        location=config["region"],
         credentials=credentials,
         http_options=options,
     )
     try:
-        result = run_job(job, Path.cwd(), args.cache, args.output, generation, embedding)
+        result = run_job(
+            job,
+            Path.cwd(),
+            args.cache,
+            args.output,
+            generation,
+            embedding,
+            backend_factory=backend_factory,
+        )
         print(json.dumps(result), flush=True)
         return 0 if result["status"] == "completed" else 2
     finally:

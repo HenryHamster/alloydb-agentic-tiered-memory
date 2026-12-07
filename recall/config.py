@@ -1,5 +1,6 @@
 """Recall tuning: search depth, memory types and the ranking constants in one place."""
 
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -114,3 +115,12 @@ class RecallConfig:
     # With Reflect enabled, widen from hot to warm/archived until this many results are kept.
     # Without a reranker, search all tiers rather than assuming relevance.
     tier_min_hits: int = 3
+    ranking: str = "ai.rank"
+
+    def __post_init__(self):
+        if self.ranking not in ("ai.rank", "rrf"):
+            raise ValueError("MEMORY_RANKING must be ai.rank or rrf")
+
+    @classmethod
+    def from_env(cls):
+        return cls(ranking=os.getenv("MEMORY_RANKING", "ai.rank"))

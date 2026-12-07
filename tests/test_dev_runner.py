@@ -17,7 +17,7 @@ import pytest
 from google.genai import types
 from test_offline import MemoryValkey
 
-from devtools import bootstrap, files
+from devtools import bootstrap, files, worker
 from devtools.bootstrap import extract_bundle
 from devtools.cache import (
     CachedConnection,
@@ -50,6 +50,41 @@ from valkey_buffer import SessionBuffer
 
 SOURCE = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("DEV_TEST_DSN")
+
+
+def test_worker_local_uses_environment_and_adc(tmp_path, monkeypatch):
+    from google import genai
+
+    job_file = tmp_path / "local-job.json"
+    save_json(job_file, {"config": {"project": "ignored-job-project"}})
+    monkeypatch.setenv("PROJECT_ID", "local-vertex-project")
+    monkeypatch.setenv("REGION", "us-east1")
+    monkeypatch.setenv("GENAI_LOCATION", "global")
+    client = Mock()
+    run = Mock(return_value={"status": "completed"})
+    monkeypatch.setattr(genai, "Client", client)
+    monkeypatch.setattr(worker, "run_job", run)
+
+    assert (
+        worker.main(
+            [
+                "--local",
+                "--job",
+                str(job_file),
+                "--cache",
+                str(tmp_path / "cache"),
+                "--output",
+                str(tmp_path / "output"),
+            ]
+        )
+        == 0
+    )
+
+    assert run.call_args.args[0]["config"]["project"] == "local-vertex-project"
+    factory = run.call_args.kwargs["backend_factory"]
+    assert factory.func is worker.CloudBackend and factory.keywords == {"local": True}
+    assert [call.kwargs["location"] for call in client.call_args_list] == ["global", "us-east1"]
+    assert all(call.kwargs["credentials"] is None for call in client.call_args_list)
 
 
 class FixtureModels:

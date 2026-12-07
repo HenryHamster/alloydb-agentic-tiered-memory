@@ -245,7 +245,7 @@ def build_memory_system(
     recall_config=RecallConfig(),
     reflect=False,
 ):
-    """Uses migrations 004/005, separate generation/embedding endpoints and ai.rank.
+    """Uses migrations 004–006, separate model endpoints and configurable ranking.
 
     Observation/Reflect maintenance happens explicitly at session boundaries, not every
     N turns. This keeps maintenance timing deterministic for both the app and benchmark.
@@ -294,13 +294,16 @@ def main(argv=None):
     from db_clients import get_db_connection, get_valkey_client
 
     project = os.environ["PROJECT_ID"]
+    recall_config = RecallConfig.from_env()
     generation = genai.Client(
         vertexai=True, project=project, location=os.getenv("GENAI_LOCATION", "global")
     )
     embedding = genai.Client(
         vertexai=True, project=project, location=os.getenv("REGION", "us-east1")
     )
-    system = build_memory_system(get_db_connection, get_valkey_client(), generation, embedding)
+    system = build_memory_system(
+        get_db_connection, get_valkey_client(), generation, embedding, recall_config=recall_config
+    )
     scope = Scope(args.user, args.project, args.session)
     try:
         if args.reflect_only:

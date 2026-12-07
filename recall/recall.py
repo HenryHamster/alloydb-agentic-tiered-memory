@@ -438,7 +438,7 @@ def build_recaller(
     strict: bool = False,
     config: RecallConfig = RecallConfig(),
 ):
-    """Production wiring: AlloyDB store, Retain's embedder, ai.rank() and Gemini."""
+    """Wire the SQL store, Retain's embedder, and the configured ranking mode."""
     from recall.alloydb_store import AlloyDBRecallStore
     from recall.reranker import AlloyDBReranker
     from retain.embeddings import GeminiEmbedder
@@ -448,7 +448,7 @@ def build_recaller(
         store=AlloyDBRecallStore(conn_factory, reflect_enabled=reflect_store is not None),
         # Same model as the write path, so query and fact vectors are comparable.
         embedder=GeminiEmbedder(embedding_client or genai_client),
-        reranker=AlloyDBReranker(conn_factory),
+        reranker=AlloyDBReranker(conn_factory) if config.ranking == "ai.rank" else None,
         generate=GeminiGenerator(genai_client),
         config=config,
         reflect_store=reflect_store,

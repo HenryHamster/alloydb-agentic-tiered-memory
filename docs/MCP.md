@@ -45,6 +45,32 @@ export VALKEY_HOST="<valkey-ip>"
 The server starts without these and lists its tools; a tool call then returns an error
 naming the missing setting.
 
+## Local AlloyDB Omni and Valkey
+
+Run Omni and Valkey on loopback. In the Omni database for MCP, apply migrations
+004–006 from [sql/README.md](../sql/README.md). Apply 006 with psql autocommit so
+its concurrent index runs in its own transaction. Use the same stdio command and
+memory scope settings as above, with these backend settings for example:
+
+```bash
+export DB_HOST=127.0.0.1 DB_PORT=15432 DB_NAME=postgres DB_USER=postgres
+export VALKEY_HOST=127.0.0.1 VALKEY_PORT=16379
+export DB_SSLMODE=disable MEMORY_RANKING=rrf
+# Supply DB_PASSWORD from a local secret source and export it to the server process.
+```
+
+Alternatively, set `DB_DSN` to a PostgreSQL URI or keyword connection string and
+leave `DB_PASSWORD` unset. The DSN supplies its own connection settings. In
+either mode, `DB_SSLMODE` overrides the DSN's `sslmode`, and the default is
+`require`. Use `disable` for a loopback instance without TLS. With neither
+credential setting, DB login uses the existing IAM token with TLS required.
+
+`MEMORY_RANKING=rrf` uses reciprocal rank fusion for vector, text, and graph
+candidates. It omits the cross-encoder score gates and expansions that require
+those scores. The default is `ai.rank`. A ranking error in that mode is
+reported to the caller. Both settings also work with `python -m tiered_memory`.
+Vertex still supplies generation and 768-dimensional embeddings through host ADC.
+
 ## Install in Claude Code
 
 ```

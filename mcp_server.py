@@ -23,6 +23,7 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
+from recall.config import RecallConfig
 from retain.models import Scope
 
 logger = logging.getLogger("tiered_memory.mcp")
@@ -59,6 +60,7 @@ def build_from_env():
     project = os.environ.get("PROJECT_ID", "").strip()
     if not project:
         raise RuntimeError("Set PROJECT_ID (and the DB_* / VALKEY_* settings); see docs/MCP.md")
+    recall_config = RecallConfig.from_env()
     generation = genai.Client(
         vertexai=True, project=project, location=os.getenv("GENAI_LOCATION", "global")
     )
@@ -71,6 +73,7 @@ def build_from_env():
         generation,
         embedding,
         model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+        recall_config=recall_config,
     )
     return system, (generation, embedding)
 
