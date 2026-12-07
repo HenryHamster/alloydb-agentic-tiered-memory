@@ -24,15 +24,17 @@ uv sync --extra adk --extra dev
 
 Alternatively, create a virtual environment and run `python -m pip install -r requirements.txt`. Development tools are available through `python -m pip install -e '.[adk,dev]'`.
 
-## Use it from your agent
+## Use it from your agents
 
-The memory is also an MCP server and a Claude Code plugin with a skill. After the cloud setup below:
+Run the memory as an always-on local service, with AlloyDB Omni in Docker, and connect Claude Code and Hermes Agent to it. Turns are saved automatically after every reply. Recall is a tool the agent calls with a search it writes itself. Agents that name the same memory share it.
 
+```bash
+scripts/install-server.sh --project <gcp-project> --key key.json                          # once, on the server
+node scripts/connect.mjs --url http://<server>:8765 --token <token> --project ~/my-repo   # each Claude Code project
+python3 scripts/connect-hermes.py --url http://<server>:8765 --token <token>              # Hermes
 ```
-/plugin install tiered-memory --marketplace HenryHamster/alloydb-agentic-tiered-memory
-```
 
-Configuration, the tool list and other MCP clients: [docs/MCP.md](docs/MCP.md).
+Details, the tool arguments and other MCP clients: [docs/MCP.md](docs/MCP.md).
 
 ## Run your own questions
 

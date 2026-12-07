@@ -1,125 +1,193 @@
-# Use the memory from any agent (MCP server and Claude Code plugin)
+# Use the memory from your agents (memory service, Claude Code, Hermes, MCP)
 
-`mcp_server.py` exposes the tiered memory as MCP tools. The repository is also a Claude
-Code plugin: installing it starts the server and adds a `tiered-memory` skill that tells
-the agent when to recall and when to save.
+One always-on **memory service** runs next to a local AlloyDB Omni database. Every agent you
+connect talks to it over HTTP:
 
-| Tool | What it does |
-| --- | --- |
-| `recall_context(query)` | Fast per-turn context: long-term facts plus this session's recent turns |
-| `search_memory(query, time_range?, include_episodes?)` | Deeper search, optionally date-bounded |
-| `get_episode(episode_id)` | The original conversation round behind a memory |
-| `get_supporting(observation_id)` | The facts behind an observation |
-| `remember_turn(user_text, assistant_text, ...)` | Retain one exchange (synchronous; a few seconds) |
-| `finish_session()` | Build observations at the end of a conversation |
+- **Saving (retain)** is automatic. After each turn the client sends the user's message and
+  the final reply (no tool calls, no tool output). The service extracts facts in the
+  background and builds summaries ("observations") every 10 turns with a cheaper model.
+  The agent never waits for it.
+- **Recall** is a tool the agent calls when a request may depend on earlier sessions. The
+  agent writes the search itself (rephrasings, time range, names, list flag), so recall makes
+  no model call on the service. A skill (Claude Code) or a system-prompt block (Hermes)
+  tells the agent when and how to call it.
 
-User, project and session are never tool arguments. The server reads them from the
-environment, so the model can't read or write another user's memory.
+A **memory** is a name, such as `henry`. A client either attaches to an existing memory or
+creates one. Clients that use the same name share everything in it. Clients that use
+different names see nothing of each other. Both connect scripts default to your login name,
+so your Claude Code projects and your Hermes agent share one memory unless you pick another
+name.
 
-## Prerequisites
+## 1. Start the server (once per machine that hosts the memory)
 
-The server uses the same backend as the rest of the repository: AlloyDB with schemas
-004–006 applied, Memorystore for Valkey, and Vertex AI. Follow [SETUP.md](SETUP.md) and
-[sql/README.md](../sql/README.md) first. The server must run somewhere that can reach the
-private endpoints (the codelab's VM, or a host on that VPC). You also need
-[uv](https://docs.astral.sh/uv/) and Application Default Credentials
-(`gcloud auth application-default login`).
-
-## Configure
-
-Export these in the shell that starts your agent; the server inherits them.
+You need Docker with the compose plugin and a Google Cloud service-account key that can call
+Vertex AI. Gemini does extraction and summaries, Google embeddings are used for search, and
+the Vertex ranker serves `ai.rank`.
 
 ```bash
-# Whose memory this is (required), and optional project visibility
-export MEMORY_USER_ID="alice"
-export MEMORY_PROJECT_ID="my-project"    # optional
-# export MEMORY_SESSION_ID="..."         # optional; default is a new id per agent session
-
-# Backend, as in .env.example
-export PROJECT_ID="<gcp-project>" REGION="us-east1" GENAI_LOCATION="global"
-export DB_HOST="<alloydb-private-ip>" DB_USER="<iam-db-user>" DB_NAME="postgres"
-export VALKEY_HOST="<valkey-ip>"
-# export LLM_MODEL="gemini-4-hydrogen"  MEMORY_LOG_LEVEL="INFO"
+scripts/install-server.sh --project <gcp-project> --key /path/to/key.json
 ```
 
-The server starts without these and lists its tools; a tool call then returns an error
-naming the missing setting.
+This starts two containers (`deploy/local/docker-compose.yml`), both with
+`restart: unless-stopped`:
 
-## Local AlloyDB Omni and Valkey
+- `omni`: AlloyDB Omni 17.10. Its data lives in the `omni-data` volume, and it listens on
+  127.0.0.1:55433 only.
+- `memory`: the memory service on port 8765.
 
-Run Omni and Valkey on loopback. In the Omni database for MCP, apply migrations
-004–006 from [sql/README.md](../sql/README.md). Apply 006 with psql autocommit so
-its concurrent index runs in its own transaction. Use the same stdio command and
-memory scope settings as above, with these backend settings for example:
+The script writes `deploy/local/.env` with mode 600. That file holds the generated database
+password and the **service token** that clients need. Re-running the script keeps both.
+
+Options:
+
+- `--bind 127.0.0.1` serves this machine only.
+- `--ranking rrf` uses reciprocal-rank fusion when the key cannot call the Vertex ranker.
+- `--port`
+- `--default-memory NAME` sets the memory for MCP clients that send no memory name.
+
+To use other models, add `LLM_PROVIDER`, `LLM_MODEL` or `MEMORY_MAINTENANCE_MODEL` to that
+`.env` and re-run the script. See [LLM generation](CANDIDATE.md#llm-generation).
+
+Check it:
 
 ```bash
-export DB_HOST=127.0.0.1 DB_PORT=15432 DB_NAME=postgres DB_USER=postgres
-export VALKEY_HOST=127.0.0.1 VALKEY_PORT=16379
-export DB_SSLMODE=disable MEMORY_RANKING=rrf
-# Supply DB_PASSWORD from a local secret source and export it to the server process.
+curl http://localhost:8765/health
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8765/v1/status
 ```
 
-Alternatively, set `DB_DSN` to a PostgreSQL URI or keyword connection string and
-leave `DB_PASSWORD` unset. The DSN supplies its own connection settings. In
-either mode, `DB_SSLMODE` overrides the DSN's `sslmode`, and the default is
-`require`. Use `disable` for a loopback instance without TLS. With neither
-credential setting, DB login uses the existing IAM token with TLS required.
+Stop it with `docker compose -f deploy/local/docker-compose.yml down`. Memories stay in the
+volume.
 
-`MEMORY_RANKING=rrf` uses reciprocal rank fusion for vector, text, and graph
-candidates. It omits the cross-encoder score gates and expansions that require
-those scores. The default is `ai.rank`. A ranking error in that mode is
-reported to the caller. Both settings also work with `python -m tiered_memory`.
-Vertex still supplies generation and 768-dimensional embeddings through host ADC.
+## 2. Connect Claude Code (per project, opt-in)
 
-Gemini is the default for the server's own generation. To use Claude or OpenAI, set
-`LLM_PROVIDER`, `LLM_MODEL`, and the corresponding API key as described in
-[LLM generation](CANDIDATE.md#llm-generation). Install the matching extra in the
-checkout used by the server, for example `uv sync --extra mcp --extra anthropic`.
-AlloyDB, Valkey, and Google embeddings are still required.
+You need Node 18+ and the `claude` CLI on the client machine.
 
-## Install in Claude Code
-
-```
-/plugin marketplace add HenryHamster/alloydb-agentic-tiered-memory
-/plugin install tiered-memory@alloydb-agentic-tiered-memory
+```bash
+node scripts/connect.mjs --url http://<server>:8765 --token <token> --project /path/to/project [--memory henry]
 ```
 
-On Claude Code 2.1.275 or later, one line does both:
-`/plugin install tiered-memory --marketplace HenryHamster/alloydb-agentic-tiered-memory`.
+The script does three things:
 
-Restart Claude Code. `/mcp` should list `tiered-memory`; the skill loads when a request
-involves past conversations or "remember…".
+1. It attaches the project to the memory, creating the memory if the name is new.
+2. It writes the URL, token and memory name into the project's
+   `.claude/settings.local.json`. That file is not checked in, and the script adds it to
+   `.gitignore` in git repositories.
+3. It installs this repository as the `tiered-memory` plugin **for that project only**
+   (`claude plugin ... --scope local`). Your global Claude Code setup is not changed.
 
-To try a local checkout instead: `/plugin marketplace add /path/to/this/repo`.
+The plugin adds three pieces:
+
+- The `recall`, `get_episode`, `get_supporting` and `list_memories` tools, through the
+  service's MCP endpoint.
+- The `tiered-memory` skill, which tells the agent when to recall and how to write the search.
+- A Stop hook (`clients/claude-code/retain-hook.mjs`) that sends each new turn to the service
+  when the agent finishes replying. It never blocks the session. A turn that could not be
+  sent goes with the next one.
+
+Other commands:
+
+- `node scripts/connect.mjs --url ... --token ... --list` lists the memories on the service.
+- `node scripts/connect.mjs --project DIR --off` disconnects a project. Saved memories stay.
+
+## 3. Connect Hermes Agent
+
+Run this with Hermes' own Python, which has PyYAML:
+
+```bash
+python3 scripts/connect-hermes.py --url http://<server>:8765 --token <token> [--memory henry] [--hermes-home ~/.hermes]
+```
+
+The script makes these changes, then you restart Hermes:
+
+- It copies the `tiered_memory` memory provider (`clients/hermes/tiered_memory/`) into
+  `$HERMES_HOME/plugins/`.
+- It sets `memory.provider: tiered_memory` and the URL and memory name in `config.yaml`, after
+  keeping a backup next to it.
+- It puts `MEMORY_SERVICE_TOKEN` in `$HERMES_HOME/.env`.
+
+What the provider does in Hermes:
+
+- Each finished turn is sent from Hermes' background `sync_turn` worker. A turn that could not
+  be sent is spooled to `$HERMES_HOME/tiered_memory_pending.jsonl` and resent with the next one.
+- The model gets two tools: `memory_recall` and `memory_get_episode`.
+- Cron and subagent contexts never write to the memory.
+
+To switch back to the built-in memory, run
+`python3 scripts/connect-hermes.py --hermes-home ~/.hermes --off`.
 
 ## Other MCP clients
 
-Any client that runs stdio servers can use the same command:
+Point any client that supports streamable-HTTP MCP at `http://<server>:8765/mcp` with two
+headers:
 
-```json
-{
-  "mcpServers": {
-    "tiered-memory": {
-      "command": "uv",
-      "args": ["run", "--quiet", "--directory", "/path/to/repo", "--extra", "mcp",
-               "python", "-m", "mcp_server"],
-      "env": { "MEMORY_USER_ID": "alice" }
-    }
-  }
-}
+```
+Authorization: Bearer <token>
+X-Memory-Name: henry
 ```
 
-For Claude or OpenAI, add `"--extra", "anthropic"` or `"--extra", "openai"` before
-`"python"` in the args above. Without uv, use `pip install -e '.[mcp]'` (or
-`'.[mcp,anthropic]'` or `'.[mcp,openai]'`) and run `tiered-memory-mcp`.
+Clients that cannot set headers can use `?memory=henry` instead. Copy
+[skills/tiered-memory/SKILL.md](../skills/tiered-memory/SKILL.md) into the agent's
+instructions if it has no skills. To save turns, POST them to the REST API:
 
-Copy the guidance in [skills/tiered-memory/SKILL.md](../skills/tiered-memory/SKILL.md) into
-your agent's system prompt if it doesn't support skills.
+```
+POST /v1/memories/{name}/turns
+{"client": "codex", "session_id": "...", "turns": [{"id": "unique-per-turn", "user": "...", "assistant": "...", "at": "ISO time"}]}
+```
 
-## Notes
+Turn ids are de-duplicated, so resending is safe. All routes are listed at the top of
+`memory_service/app.py`.
 
-- One server process is one memory session. Calls are serialized, as `TieredMemory` requires.
-- `remember_turn` commits before returning; Reflect stays off, as in `build_memory_system`.
-- Strict mode is on: if Valkey or AlloyDB is unreachable, tools fail rather than answering
-  from partial memory.
-- `search_memory` results leave out the per-stage `trace` to save the agent's context.
+### Recall tool arguments
+
+| Argument | Meaning |
+| --- | --- |
+| `query` | The user's question, as written (required) |
+| `queries` | 2-4 short rephrasings naming the specific people, projects, files or topics |
+| `time_range` | `YYYY-MM-DD/YYYY-MM-DD` (end inclusive) or a phrase such as "last week", only for questions about a period |
+| `entities` | Names the question is about |
+| `wants_list` | True for "all", "every time", "how many" |
+
+The result has these fields:
+
+- `context`: the memory text to read.
+- `memories_found`
+- `time_window`: the time window that was applied.
+- `warnings`: for example, an unreadable `time_range`.
+
+Each memory line carries an episode id. `get_episode` returns the original turn behind it.
+
+## Notes and limits
+
+- Every machine that runs the service needs its own Google key. Embeddings are Google-only.
+- One service and one database can hold many memories. The token protects the whole
+  service. Anyone with the token can read every memory on it, so give one service to one
+  person or a trusted team.
+- The service runs one retain worker. Turns are queued in the database, so they survive
+  restarts.
+- Omni has not been tested on Windows. The server is tested on Linux. The clients work on
+  any OS with Node 18+ (Claude Code) or Python 3.10+ (Hermes).
+
+## Single-process stdio server (older path)
+
+`mcp_server.py` is a stdio MCP server that holds one memory session per process and reads
+`MEMORY_USER_ID`, `MEMORY_PROJECT_ID` and the backend settings (`DB_*`, `PROJECT_ID`,
+`MEMORY_RANKING`) from its environment. It has these tools:
+
+- `recall_context`
+- `search_memory`
+- `get_episode`
+- `get_supporting`
+- `remember_turn`
+- `finish_session`
+
+It still works, for example for Codex or Antigravity:
+
+```json
+{"mcpServers": {"tiered-memory": {"command": "uv", "args": ["run", "--quiet", "--directory",
+  "/path/to/repo", "--extra", "mcp", "python", "-m", "mcp_server"], "env": {"MEMORY_USER_ID": "alice"}}}}
+```
+
+For a loopback Omni, set `DB_HOST=127.0.0.1 DB_PORT=... DB_USER=postgres DB_SSLMODE=disable`
+and `DB_PASSWORD` (or `DB_DSN`), plus `MEMORY_RANKING=rrf` if `ai.rank` is unavailable. The
+memory service above is the recommended path. It saves turns without the agent having to
+call a tool, and it shares one memory between agents.

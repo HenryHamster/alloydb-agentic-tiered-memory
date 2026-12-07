@@ -1,5 +1,5 @@
 # Local memory: AlloyDB Omni plus the memory service, always on (restart: unless-stopped).
-# Settings come from .env next to this file; `scripts/install.sh` writes it.
+# Settings come from .env next to this file; `scripts/install-server.sh` writes it.
 name: tiered-memory
 
 services:
@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     entrypoint: ["/bin/bash", "/omni-entrypoint.sh"]
     environment:
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/install.sh to create .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/install-server.sh to create .env}
     volumes:
       - omni-data:/var/lib/postgresql/data
       - ./omni-entrypoint.sh:/omni-entrypoint.sh:ro
