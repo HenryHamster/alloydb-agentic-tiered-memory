@@ -25,8 +25,7 @@ class GeminiEmbedder:
         if any(not isinstance(text, str) or not text.strip() for text in texts):
             raise ValueError("Embedding inputs must be nonempty strings")
         vectors = []
-        for start in range(0, len(texts), self.batch_size):
-            batch = texts[start : start + self.batch_size]
+        for batch in _batches(texts, self.batch_size):
             response = self._embed(batch)
             embeddings = getattr(response, "embeddings", None)
             if not isinstance(embeddings, (list, tuple)) or len(embeddings) != len(batch):
@@ -42,6 +41,23 @@ class GeminiEmbedder:
                 if not is_rate_limited(error) or attempt == RETRY_ATTEMPTS - 1:
                     raise
                 time.sleep(backoff(attempt))
+
+
+# text-embedding-005 rejects a request over 20,000 input tokens in total; code and logs can run
+# near 2 characters per token, so cap each request's characters well below that.
+MAX_BATCH_CHARS = 30_000
+
+
+def _batches(texts, batch_size):
+    batch, chars = [], 0
+    for text in texts:
+        if batch and (len(batch) == batch_size or chars + len(text) > MAX_BATCH_CHARS):
+            yield tuple(batch)
+            batch, chars = [], 0
+        batch.append(text)
+        chars += len(text)
+    if batch:
+        yield tuple(batch)
 
 
 def _validate_vector(values):
