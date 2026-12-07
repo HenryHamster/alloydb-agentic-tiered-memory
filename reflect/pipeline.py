@@ -65,7 +65,7 @@ class Reflector:
         macro_writer: MacroWriter | None = None,
         config: ReflectConfig = ReflectConfig(),
         clock: Callable[[], datetime] = _utcnow,
-    ):
+    ) -> None:
         self.store = store
         self.embedder = embedder
         self.judge = judge
@@ -83,7 +83,7 @@ class Reflector:
            Apply the resolution to the in-memory view so later steps see merged facts and
            closed validity.
         3. _tier_facts; purged facts leave the view, so no macro is built on them.
-        4. _macros: clusters, refresh changed ones, close dissolved ones; then _tier_macros.
+        4. _build_macros: refresh changed clusters, close dissolved ones; then _tier_macros.
         5. store.write_reflect(ReflectBatch(...)) once.
         """
         if not user_id:
@@ -92,27 +92,31 @@ class Reflector:
         facts = {fact.fact_id: fact for fact in self.store.user_facts(user_id)}
         if any(fact.scope.user_id != user_id for fact in facts.values()):
             raise ValueError("Store returned facts of another user")
-        ids = sorted(facts)
-        stored = self.store.fact_states(ids)
-        states = {fact_id: state_of(stored, fact_id) for fact_id in ids}
-        links = list(self.store.links_among(ids))
-        rows = list(self.store.entity_rows(ids))
+        fact_ids = sorted(facts)
+        stored_states = self.store.fact_states(fact_ids)
+        states = {fact_id: state_of(stored_states, fact_id) for fact_id in fact_ids}
+        links = list(self.store.links_among(fact_ids))
+        fact_entities = list(self.store.entity_rows(fact_ids))
         existing_macros = list(self.store.user_macros(user_id))
 
-        resolution = self._resolve(facts, states, links, rows, now)
-        facts, states, links, rows = _apply(resolution, facts, states, links, rows)
+        resolution = self._resolve(facts, states, links, fact_entities, now)
+        facts, states, links, fact_entities = _apply_resolution(
+            resolution, facts, states, links, fact_entities
+        )
 
         fact_states, purged_facts = self._tier_facts(facts, states, now)
         for fact_id in purged_facts:
             facts.pop(fact_id)
-        gone = set(purged_facts)
+        purged_fact_ids = set(purged_facts)
         states = {state.fact_id: state for state in fact_states}
         links = [
-            link for link in links if link.from_fact_id not in gone and link.to_fact_id not in gone
+            link
+            for link in links
+            if link.from_fact_id not in purged_fact_ids and link.to_fact_id not in purged_fact_ids
         ]
-        rows = [row for row in rows if row.fact_id not in gone]
+        fact_entities = [row for row in fact_entities if row.fact_id not in purged_fact_ids]
 
-        macros = self._macros(user_id, facts, states, links, rows, now, existing_macros)
+        macros = self._build_macros(facts, states, links, fact_entities, now, existing_macros)
         macros, purged_macros = self._tier_macros(macros, facts, states, now)
 
         batch = ReflectBatch(
@@ -162,15 +166,24 @@ class Reflector:
         self.store.write_reflect(batch)
         return batch
 
-    def _resolve(self, facts, states, links, rows, now) -> Resolution:
+    def _resolve(
+        self,
+        facts: Mapping[str, MemoryFact],
+        states: Mapping[str, FactState],
+        links: Sequence[MemoryLink],
+        fact_entities: Sequence[FactEntity],
+        now: datetime,
+    ) -> Resolution:
         if self.judge is None:
             return Resolution()
         config = self.config.consolidation
-        candidates = find_candidates(facts, states, links, rows, config)
+        candidates = find_candidates(facts, states, links, fact_entities, config)
         if not candidates:
             return Resolution()
         judgments = self.judge(candidates, facts)
-        resolution = resolve(judgments, candidates, facts, states, rows, now=now, config=config)
+        resolution = resolve(
+            judgments, candidates, facts, states, fact_entities, now=now, config=config
+        )
         if not resolution.consolidations:
             return resolution
         texts = [item.merged.text for item in resolution.consolidations]
@@ -181,7 +194,15 @@ class Reflector:
         )
         return replace(resolution, consolidations=embedded)
 
-    def _macros(self, user_id, facts, states, links, rows, now, existing=()) -> list[MacroMemory]:
+    def _build_macros(
+        self,
+        facts: Mapping[str, MemoryFact],
+        states: Mapping[str, FactState],
+        links: Sequence[MemoryLink],
+        fact_entities: Sequence[FactEntity],
+        now: datetime,
+        existing: Sequence[MacroMemory] = (),
+    ) -> list[MacroMemory]:
         """Every macro of the user after this pass. build_clusters -> match_existing; for each
         cluster that needs_refresh, macro_writer.write -> new_or_updated_macro; one embedder
         call over "title\\nsummary" of every refreshed macro; unmatched current macros are
@@ -190,12 +211,13 @@ class Reflector:
         if self.macro_writer is None:
             return existing
         by_id = {macro.macro_id: macro for macro in existing}
-        clusters = build_clusters(facts, states, links, rows, self.config.macros)
+        clusters = build_clusters(facts, states, links, fact_entities, self.config.macros)
         refreshed: list[MacroMemory] = []
         kept: dict[str, MacroMemory] = {}
         for cluster, matched in match_existing(clusters, existing, self.config.macros):
-            if matched is None and macro_id_for(cluster) in by_id:
-                matched = by_id[macro_id_for(cluster)]  # closed earlier, same evidence again
+            if matched is None:
+                # A closed macro can return when its exact evidence set reappears.
+                matched = by_id.get(macro_id_for(cluster))
             if matched is not None and not needs_refresh(cluster, matched):
                 kept[matched.macro_id] = (
                     matched if matched.is_current else replace(matched, valid_to=None)
@@ -213,14 +235,21 @@ class Reflector:
                 for macro, vector in zip(refreshed, vectors)
             ]
         touched = {macro.macro_id for macro in refreshed} | set(kept)
-        rest = [
+        unmatched_macros = [
             macro if not macro.is_current else replace(macro, valid_to=now)
             for macro in existing
             if macro.macro_id not in touched
         ]
-        return sorted([*refreshed, *kept.values(), *rest], key=lambda macro: macro.macro_id)
+        return sorted(
+            [*refreshed, *kept.values(), *unmatched_macros], key=lambda macro: macro.macro_id
+        )
 
-    def _tier_facts(self, facts, states, now) -> tuple[list[FactState], list[str]]:
+    def _tier_facts(
+        self,
+        facts: Mapping[str, MemoryFact],
+        states: Mapping[str, FactState],
+        now: datetime,
+    ) -> tuple[list[FactState], list[str]]:
         """rank_score + next_tier per fact, then apply_hot_cap. Superseded facts and
         consolidated originals are capped at archived. Returns (updated states, purged ids)."""
         config = self.config.tiers
@@ -246,16 +275,20 @@ class Reflector:
             )
             history = not fact.is_current or state.consolidated_into is not None
             proposed[fact_id] = tier if tier == Tier.PURGED or not history else Tier.ARCHIVED
-        purged = sorted(i for i, tier in proposed.items() if tier == Tier.PURGED)
-        kept = {i: tier for i, tier in proposed.items() if tier != Tier.PURGED}
-        tiers = apply_hot_cap(kept, scores, config)
+        tiers, purged = _finalize_tiers(proposed, scores, config)
         updated = [
             _retier(current[fact_id], tiers[fact_id], scores[fact_id], now)
             for fact_id in sorted(tiers)
         ]
         return updated, purged
 
-    def _tier_macros(self, macros, facts, states, now) -> tuple[list[MacroMemory], list[str]]:
+    def _tier_macros(
+        self,
+        macros: Sequence[MacroMemory],
+        facts: Mapping[str, MemoryFact],
+        states: Mapping[str, FactState],
+        now: datetime,
+    ) -> tuple[list[MacroMemory], list[str]]:
         """Same lifecycle as facts: evidence = len(supporting_fact_ids), confidence = min of
         the supporting facts, created_at = updated_at. Closed macros are capped at archived.
         Returns (updated macros, purged ids)."""
@@ -286,14 +319,21 @@ class Reflector:
             )
             closed = not macro.is_current
             proposed[macro_id] = tier if tier == Tier.PURGED or not closed else Tier.ARCHIVED
-        purged = sorted(i for i, tier in proposed.items() if tier == Tier.PURGED)
-        kept = {i: tier for i, tier in proposed.items() if tier != Tier.PURGED}
-        tiers = apply_hot_cap(kept, scores, config)
+        tiers, purged = _finalize_tiers(proposed, scores, config)
         updated = [
             replace(by_id[macro_id], tier=tiers[macro_id], rank_score=scores[macro_id])
             for macro_id in sorted(tiers)
         ]
         return updated, purged
+
+
+def _finalize_tiers(
+    proposed: Mapping[str, Tier], scores: Mapping[str, float], config: TierConfig
+) -> tuple[dict[str, Tier], list[str]]:
+    """Separate deletions before capping the surviving hot rows."""
+    purged = sorted(row_id for row_id, tier in proposed.items() if tier == Tier.PURGED)
+    kept = {row_id: tier for row_id, tier in proposed.items() if tier != Tier.PURGED}
+    return apply_hot_cap(kept, scores, config), purged
 
 
 def _retier(state: FactState, tier: Tier, score: float, now: datetime) -> FactState:
@@ -313,19 +353,20 @@ def _embed(embedder: Embedder, texts: Sequence[str]) -> list[tuple[float, ...]]:
     return [tuple(float(value) for value in vector) for vector in vectors]
 
 
-def _apply(
+def _apply_resolution(
     resolution: Resolution,
     facts: Mapping[str, MemoryFact],
     states: Mapping[str, FactState],
     links: Sequence[MemoryLink],
-    rows: Sequence[FactEntity],
-):
+    fact_entities: Sequence[FactEntity],
+) -> tuple[dict[str, MemoryFact], dict[str, FactState], list[MemoryLink], list[FactEntity]]:
     """The view after the resolution's writes, so tiering and clustering see them."""
-    facts, states, links, rows = dict(facts), dict(states), list(links), list(rows)
+    facts, states = dict(facts), dict(states)
+    links, fact_entities = list(links), list(fact_entities)
     for item in resolution.consolidations:
         facts[item.merged.fact_id] = item.merged
         states[item.merged.fact_id] = item.state
-        rows.extend(item.fact_entities)
+        fact_entities.extend(item.fact_entities)
     for change in resolution.supersessions:
         old = facts[change.old_fact_id]
         facts[old.fact_id] = replace(
@@ -333,7 +374,7 @@ def _apply(
         )
     states.update({state.fact_id: state for state in resolution.states})
     links.extend(resolution.links)
-    return facts, states, links, rows
+    return facts, states, links, fact_entities
 
 
 def build_reflector(
@@ -342,7 +383,7 @@ def build_reflector(
     embedder: Embedder,
     generate: StructuredGenerator,
     config: ReflectConfig = ReflectConfig(),
-):
+) -> Reflector:
     """Wire AlloyDB to caller-provided embedding and structured-generation adapters.
 
     Reflect selects no SDK or model. Adapters own provider configuration and retries.

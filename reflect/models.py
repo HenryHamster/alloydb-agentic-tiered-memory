@@ -7,6 +7,15 @@ from enum import StrEnum
 from retain.models import FactEntity, MemoryFact, MemoryLink, Scope, Supersession, Visibility
 
 
+def visibility_domain(scope: Scope, visibility: Visibility) -> tuple[str, Visibility, str | None]:
+    """IDs that must match before facts or macros can share a visibility domain."""
+    if visibility == Visibility.PROJECT:
+        return (scope.user_id, visibility, scope.project_id)
+    if visibility == Visibility.SESSION:
+        return (scope.user_id, visibility, scope.session_id)
+    return (scope.user_id, visibility, None)
+
+
 class Tier(StrEnum):
     """Search order for Recall. Hottest first."""
 
@@ -103,7 +112,7 @@ class Cluster:
 
 @dataclass(frozen=True)
 class MacroMemory:
-    """One synthesized narrative (proposal: "MacroMemories" table)."""
+    """One synthesized narrative stored in macro_memories."""
 
     macro_id: str
     scope: Scope
