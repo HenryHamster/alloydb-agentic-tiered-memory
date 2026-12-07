@@ -137,7 +137,7 @@ def test_backend_ranking_is_explicit(monkeypatch, ranking):
         monkeypatch.delenv("MEMORY_RANKING", raising=False)
     else:
         monkeypatch.setenv("MEMORY_RANKING", ranking)
-    monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace())
+    monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace(close=lambda: None))
 
     system, _ = build_from_env()
     try:
