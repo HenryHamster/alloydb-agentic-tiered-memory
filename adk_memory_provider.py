@@ -1,5 +1,5 @@
 from concurrent.futures import Future
-from typing import Any, Dict, Optional
+from typing import Any
 
 import redis
 
@@ -36,11 +36,11 @@ class ADKTieredMemoryProvider:
     def get_context_for_turn(
         self,
         user_id: str,
-        project_id: Optional[str],
+        project_id: str | None,
         session_id: str,
         user_query: str,
-        prev_session_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        prev_session_id: str | None = None,
+    ) -> dict[str, Any]:
         """Reads Valkey buffer (<1ms) and AlloyDB hybrid entities before agent reasoning."""
         if self.memory_system is not None:
             from retain.models import Scope
@@ -84,7 +84,7 @@ class ADKTieredMemoryProvider:
             "retrieved_entities": entities,
         }
 
-    def format_system_instruction(self, context: Dict[str, Any], base_prompt: str = "") -> str:
+    def format_system_instruction(self, context: dict[str, Any], base_prompt: str = "") -> str:
         """Injects ambient entities and short-term summaries into the agent's prompt."""
         if "candidate_context" in context:
             return base_prompt + "\n\n" + context["candidate_context"].format()
@@ -109,11 +109,11 @@ Memory persistence is managed automatically by the platform behind the scenes. D
     def record_turn_async(
         self,
         user_id: str,
-        project_id: Optional[str],
+        project_id: str | None,
         session_id: str,
         user_msg: str,
         ai_msg: str,
-        prev_session_id: Optional[str] = None,
+        prev_session_id: str | None = None,
     ) -> Future:
         """Updates Valkey sliding window and triggers background AlloyDB extraction."""
         if self.memory_system is not None:

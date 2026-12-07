@@ -3,7 +3,6 @@
 import json
 import logging
 import math
-import time
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Protocol
@@ -20,7 +19,7 @@ from retain.models import (
     is_broader,
     is_code_built,
 )
-from shared.llm import DEFAULT_MODEL, RETRY_ATTEMPTS, backoff, is_rate_limited, thinking
+from shared.llm import DEFAULT_MODEL, generate_json
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +180,9 @@ def _reader_for(fact):
 
 
 def _cosine(left, right):
+    """Semantic-link similarity; 0.0 for mismatched or zero vectors. Kept separate from
+    `embeddings.cosine` because its float rounding differs in the last digits, and link
+    weights must stay exactly as before."""
     if len(left) != len(right) or not left:
         return 0.0
     left_norm = math.sqrt(sum(value * value for value in left))
@@ -274,9 +276,10 @@ class GeminiSupersedeClassifier:
     category, with cosine >= DUPLICATE_SIMILARITY; at most `candidates_k`. Only facts the
     extractor marked as changing an earlier statement (`updating`) can supersede, so only those
     with candidates go to the model, as short texts with dates. Every other fact is a duplicate
-    of its closest candidate when that scores >= SAME_SIMILARITY on the same day, else an add. A new fact may supersede only facts whose
-    visibility is no broader than its own (a project rule never closes a global preference);
-    Retainer re-checks both rules. Invalid or missing decisions leave that fact as add.
+    of its closest candidate when that scores >= SAME_SIMILARITY on the same day, else an add.
+    A new fact may supersede only facts whose visibility is no broader than its own (a project
+    rule never closes a global preference); Retainer re-checks both rules. Invalid or missing
+    decisions leave that fact as add.
     """
 
     def __init__(
@@ -355,7 +358,9 @@ class GeminiSupersedeClassifier:
             "the listed IDs.\nINPUT:\n" + json.dumps(payload, ensure_ascii=False)
         )
         try:
-            response = self._generate(prompt)
+            response = generate_json(
+                self.client, self.model, prompt, _DECISION_SCHEMA, self.thinking_level
+            )
         except Exception as error:  # noqa: BLE001 - the model call only; store errors still raise
             # Deduplication is an optimisation: when the model call fails after its retries
             # (Gemini answered one 4-fact LoCoMo request with 429 on every attempt), the facts
@@ -367,8 +372,9 @@ class GeminiSupersedeClassifier:
         new_by_id = {fact.fact_id: fact for fact in asked}
         for row in rows:
             try:
-                row = _full_ids(row, new_ids, stored_ids)
-                decision = _parse_decision(row, new_by_id, candidate_map, decisions)
+                decision = _parse_decision(
+                    row, new_ids, stored_ids, new_by_id, candidate_map, decisions
+                )
             except (TypeError, ValueError) as error:
                 # One bad row only costs that fact its update: it is kept as new.
                 logger.warning("Ignoring invalid supersession decision: %s", error)
@@ -404,23 +410,6 @@ class GeminiSupersedeClassifier:
             and _candidate_visible(fact, candidate)
         )
 
-    def _generate(self, prompt):
-        for attempt in range(RETRY_ATTEMPTS):
-            try:
-                return self.client.models.generate_content(
-                    model=self.model,
-                    contents=prompt,
-                    config={
-                        "response_mime_type": "application/json",
-                        "response_json_schema": _decision_schema(),
-                        **thinking(self.thinking_level),
-                    },
-                )
-            except Exception as error:
-                if not is_rate_limited(error) or attempt == RETRY_ATTEMPTS - 1:
-                    raise
-                time.sleep(backoff(attempt))
-
 
 def _decision_rows(response):
     """Decision rows from a response; a malformed response yields none (every fact is added)."""
@@ -440,33 +429,23 @@ def _day(fact):
     return moment.date().isoformat() if moment else None
 
 
-def _full_ids(row, new_ids, stored_ids):
-    """A decision row with the prompt's short IDs mapped back to fact IDs."""
+def _parse_decision(row, new_ids, stored_ids, new_by_id, candidate_map, seen):
+    """A decision row with the prompt's short IDs mapped back to fact IDs, checked against the
+    asked fact's own candidates; raises on anything else."""
     if not isinstance(row, dict) or set(row) != {"id", "action", "target_ids"}:
         raise ValueError("invalid supersession fields")
     targets = row["target_ids"]
     if row["id"] not in new_ids or not isinstance(targets, list):
         raise ValueError("unknown fact ID or target list")
-    if any(target not in stored_ids for target in targets):
+    if any(not isinstance(target, str) or target not in stored_ids for target in targets):
         raise ValueError("target outside the candidate set")
-    return {
-        "fact_id": new_ids[row["id"]],
-        "action": row["action"],
-        "target_ids": [stored_ids[target] for target in targets],
-    }
-
-
-def _parse_decision(row, new_by_id, candidate_map, seen):
-    if not isinstance(row, dict) or set(row) != {"fact_id", "action", "target_ids"}:
-        raise ValueError("invalid supersession fields")
-    fact_id, target_ids = row["fact_id"], row["target_ids"]
-    if not isinstance(fact_id, str) or fact_id not in new_by_id or fact_id in seen:
-        raise ValueError("unknown or repeated fact ID")
-    if not isinstance(target_ids, list) or any(not isinstance(t, str) for t in target_ids):
-        raise ValueError("target_ids must be an array of fact IDs")
-    if len(set(target_ids)) != len(target_ids):
+    if len(set(targets)) != len(targets):
         raise ValueError("duplicate target IDs")
-    decision = UpdateDecision(fact_id, UpdateAction(row["action"]), tuple(target_ids))
+    fact_id = new_ids[row["id"]]
+    if fact_id in seen:
+        raise ValueError("repeated fact ID")
+    target_ids = tuple(stored_ids[target] for target in targets)
+    decision = UpdateDecision(fact_id, UpdateAction(row["action"]), target_ids)
     allowed = {candidate.fact_id: candidate for candidate in candidate_map[fact_id]}
     if any(target not in allowed for target in target_ids):
         raise ValueError("target outside the candidate set")
@@ -478,17 +457,16 @@ def _parse_decision(row, new_by_id, candidate_map, seen):
     return decision
 
 
-def _decision_schema():
-    return {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "id": {"type": "string"},
-                "action": {"type": "string", "enum": [action.value for action in UpdateAction]},
-                "target_ids": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["id", "action", "target_ids"],
-            "additionalProperties": False,
+_DECISION_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "action": {"type": "string", "enum": [action.value for action in UpdateAction]},
+            "target_ids": {"type": "array", "items": {"type": "string"}},
         },
-    }
+        "required": ["id", "action", "target_ids"],
+        "additionalProperties": False,
+    },
+}

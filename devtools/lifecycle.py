@@ -207,7 +207,8 @@ def tick(
                 # Retry on the next tick; do not admit runs into a half-stopped environment.
                 state["stop_error"] = type(error).__name__
         save_json(state_path, state, mode=0o644)
-        # Non-root users only need read access to controller health, not its credentials/configuration.
+        # Non-root users only need read access to controller health, not its credentials or
+        # configuration.
         return state
 
 

@@ -19,6 +19,9 @@ from retain import Scope
 from retain.models import Visibility
 from tiered_memory import build_memory_system
 
+# The only project this paid pilot may run in; its budget was authorized there.
+PILOT_PROJECT = "alloydb-memory"
+
 
 def exchanges(messages):
     """Same lossless role/event grouping as the original-codelab pilot."""
@@ -239,8 +242,8 @@ def main():
     a = p.parse_args()
     if not 0 < a.limit_usd <= 10 or not 0 <= a.infrastructure_reserve_usd < a.limit_usd:
         p.error("This pilot has a USD 10 aggregate authorization")
-    if os.environ.get("PROJECT_ID") != "alloydb-memory":
-        p.error("This pilot is authorized only in alloydb-memory")
+    if os.environ.get("PROJECT_ID") != PILOT_PROJECT:
+        p.error(f"This pilot is authorized only in {PILOT_PROJECT}")
     a.output.mkdir(parents=True, exist_ok=True)
     a.ledger.mkdir(parents=True, exist_ok=True)
     import fcntl
@@ -294,8 +297,8 @@ def main():
         save(a.output / "source_manifest.json", json.loads(a.source_manifest.read_text()))
         save(a.output / "cases.json", json.loads(a.cases.read_text()))
         logging.basicConfig(filename=a.output / "pipeline.log", level=logging.INFO)
-        generation = genai.Client(vertexai=True, project="alloydb-memory", location="global")
-        embedding = genai.Client(vertexai=True, project="alloydb-memory", location="us-east1")
+        generation = genai.Client(vertexai=True, project=PILOT_PROJECT, location="global")
+        embedding = genai.Client(vertexai=True, project=PILOT_PROJECT, location="us-east1")
         metered = SimpleNamespace(models=Models(generation, embedding, ledger))
         system = build_memory_system(
             lambda: RankConnection(get_db_connection(), ledger),

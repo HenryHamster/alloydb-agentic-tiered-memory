@@ -8,10 +8,10 @@ from typing import Any, Protocol
 
 from recall.config import EXPLAINING_RELATIONS, MemoryType
 from recall.models import Memory, TimeWindow
+from retain.embeddings import cosine  # the similarity Retain links with
 from retain.entities import normalize_name
 from retain.models import Document, Scope, Visibility, is_visible, resolve_visibility
-from retain.store import InMemoryRetainStore, _cosine
-from retain.store import _cosine as cosine  # same similarity Retain links with
+from retain.store import InMemoryRetainStore
 
 
 class RecallStore(Protocol):
@@ -87,14 +87,16 @@ def episode_visible(origin: Scope, reader: Scope) -> bool:
     return is_visible(resolve_visibility(Visibility.PROJECT, origin), origin, reader)
 
 
-_STOPWORDS = frozenset(
+# Words too common to count as a keyword match; the AlloyDB store also trims query n-grams
+# with them.
+STOPWORDS = frozenset(
     "a an and are as at be by did do does for from had has have how i in is it me my of on or "
     "our that the their this to was we were what when where which who why with you your".split()
 )
 
 
 def _words(text: str) -> set[str]:
-    return {w for w in re.findall(r"\w+", normalize_name(text)) if w not in _STOPWORDS}
+    return {w for w in re.findall(r"\w+", normalize_name(text)) if w not in STOPWORDS}
 
 
 def _phrase_in(phrase: str, text: str) -> bool:
@@ -219,9 +221,9 @@ class InMemoryRecallStore:
         ]
         best: dict[str, tuple[float, object]] = {}
         for vector in embeddings:
-            ranked = sorted(documents, key=lambda d: -_cosine(d.embedding, vector))[:limit]
+            ranked = sorted(documents, key=lambda d: -cosine(d.embedding, vector))[:limit]
             for d in ranked:
-                score = _cosine(d.embedding, vector)
+                score = cosine(d.embedding, vector)
                 if d.document_id not in best or score > best[d.document_id][0]:
                     best[d.document_id] = (score, d)
         ordered = sorted(best.values(), key=lambda row: -row[0])[:limit]

@@ -7,7 +7,6 @@ from collections import deque
 from concurrent.futures import CancelledError, Future
 from concurrent.futures import wait as wait_futures
 from datetime import datetime, timezone
-from typing import Optional
 
 from retain.models import Scope
 from shared.llm import DEFAULT_MODEL
@@ -17,15 +16,13 @@ logger = logging.getLogger(__name__)
 MAX_KEPT_FAILURES = 100
 
 
-def build_temporal_rules_prompt(
-    active_session_id: str, prev_session_id: Optional[str] = None
-) -> str:
+def build_temporal_rules_prompt(active_session_id: str, prev_session_id: str | None = None) -> str:
     """REUSABLE PROMPT HELPER: Defines temporal coreference rules for both Read and Write paths."""
     return f"""TEMPORAL COREFERENCE RULES:
 1. Do not use relative temporal words like 'currently', 'now', 'this session', 'previous session', or 'last session'.
 2. Replace any relative temporal reference with explicit session identifiers:
    - Active Session: '{active_session_id}'
-   - Previous Session: '{prev_session_id if prev_session_id else active_session_id}'
+   - Previous Session: '{prev_session_id or active_session_id}'
    (e.g., write 'User prefers Python in session {active_session_id}' instead of 'User currently prefers Python')."""
 
 
@@ -57,9 +54,9 @@ class AsyncMemoryWorker:
         session_id: str,
         user_msg: str,
         ai_msg: str,
-        prev_session_id: Optional[str] = None,
-        project_id: Optional[str] = None,
-        episode_id: Optional[str] = None,
+        prev_session_id: str | None = None,
+        project_id: str | None = None,
+        episode_id: str | None = None,
     ) -> Future:
         """Queues one round. Pass the sliding window's round_id as `episode_id` so Recall can
         skip memories from rounds the window still shows verbatim."""
@@ -173,7 +170,7 @@ class AsyncMemoryWorker:
         session_id: str,
         user_msg: str,
         ai_msg: str,
-        prev_session_id: Optional[str] = None,
+        prev_session_id: str | None = None,
     ):
         temporal_rules = build_temporal_rules_prompt(session_id, prev_session_id)
         json_fmt = '[{"entity_name": "...", "project_id": "...", "scope": "global|project|session", "summary": "..."}]'
@@ -230,17 +227,16 @@ Output (JSON array only):"""
 
         conn = self.conn_factory()
         try:
-            with conn:
-                with conn.cursor() as cur:
-                    for item in extracted_list:
-                        e_name = item.get("entity_name", "General_Fact")
-                        p_id = item.get("project_id", "global")
-                        s_scope = item.get("scope", "project")
-                        summary = item.get("summary", "")
-                        if e_name and summary:
-                            cur.execute(
-                                upsert_sql, (user_id, e_name, p_id, session_id, s_scope, summary)
-                            )
+            with conn, conn.cursor() as cur:
+                for item in extracted_list:
+                    e_name = item.get("entity_name", "General_Fact")
+                    p_id = item.get("project_id", "global")
+                    s_scope = item.get("scope", "project")
+                    summary = item.get("summary", "")
+                    if e_name and summary:
+                        cur.execute(
+                            upsert_sql, (user_id, e_name, p_id, session_id, s_scope, summary)
+                        )
             logger.info("Saved %d entities for user %s", len(extracted_list), user_id)
         finally:
             conn.close()

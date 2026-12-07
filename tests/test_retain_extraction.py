@@ -325,7 +325,7 @@ def test_extractor_retries_retryable_gemini_failure(monkeypatch):
         SimpleNamespace(text=json.dumps([fact_row()])),
     ]
     sleep = Mock()
-    monkeypatch.setattr("retain.extraction.time.sleep", sleep)
+    monkeypatch.setattr("shared.llm.time.sleep", sleep)
 
     assert len(GeminiFactExtractor(client).extract(selected)) == 1
     assert client.models.generate_content.call_count == 2
