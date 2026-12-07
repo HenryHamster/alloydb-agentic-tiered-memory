@@ -2,9 +2,10 @@
 worker and recall with agent-supplied query analysis.
 
 A memory is a name. Everything stored in it has Scope.user_id = name, so two clients that name
-the same memory share it, and a name nobody used before is a new, empty memory. Within a memory,
-`project` (e.g. the repository a Claude Code session works in) keeps project-only rules inside
-that project; facts about the user are visible from every project.
+the same memory share it, and a name nobody used before is a new, empty memory. A memory is also
+one Scope project, so everything in it is visible to every client attached to it; to keep two
+bodies of knowledge apart, use two memories. The client's `project` (e.g. the repository a
+Claude Code session works in) is kept with each turn as metadata.
 """
 
 from __future__ import annotations
@@ -287,7 +288,8 @@ class MemoryService:
         return {"memory": name, "queued": queued, "duplicates": len(rows) - queued}
 
     def scope(self, name: str, project: str | None, session_id: str) -> Scope:
-        return Scope(name, project or name, session_id)
+        # `project` is metadata only; see the module docstring.
+        return Scope(name, name, session_id)
 
     def _next_turn(self) -> Turn | None:
         conn = self.connect()

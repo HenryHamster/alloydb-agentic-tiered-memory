@@ -93,7 +93,7 @@ def test_turns_are_deduplicated_retained_in_order_and_failures_back_off(service)
     assert (first["queued"], again["queued"], again["duplicates"]) == (2, 0, 2)
     assert service.retain_one() and service.retain_one() and not service.retain_one()
     scope, episode, *_ = service.fake.retained[0]
-    assert (scope.user_id, scope.project_id, scope.session_id) == ("pytest-a", "repo", "cc:s1")
+    assert (scope.user_id, scope.project_id, scope.session_id) == ("pytest-a", "pytest-a", "cc:s1")
     assert episode == "pytest-a:cc:s1:1"
     assert len(service.fake.retained) == 1  # the failed turn waits for its retry time
 

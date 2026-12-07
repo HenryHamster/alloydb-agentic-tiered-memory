@@ -1,0 +1,9 @@
+.git
+.venv
+**/__pycache__
+.env
+dev.config.json
+experiments
+benchmark-kit
+bench/results
+*.egg-info

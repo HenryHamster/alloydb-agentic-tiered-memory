@@ -1,0 +1,70 @@
+# Local memory: AlloyDB Omni plus the memory service, always on (restart: unless-stopped).
+# Settings come from .env next to this file; `scripts/install.sh` writes it.
+name: tiered-memory
+
+services:
+  omni:
+    image: google/alloydbomni:17.10.0
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "/omni-entrypoint.sh"]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/install.sh to create .env}
+    volumes:
+      - omni-data:/var/lib/postgresql/data
+      - ./omni-entrypoint.sh:/omni-entrypoint.sh:ro
+      - ${GOOGLE_KEY_FILE:-/dev/null}:/run/gkey.json:ro
+    # Only the memory service talks to the database; publish it on localhost for debugging.
+    ports:
+      - "127.0.0.1:${OMNI_PORT:-55433}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    mem_limit: ${OMNI_MEM_LIMIT:-2g}
+
+  memory:
+    build:
+      context: ../..
+      dockerfile: deploy/local/Dockerfile
+    image: tiered-memory-service:local
+    restart: unless-stopped
+    depends_on:
+      omni:
+        condition: service_healthy
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    environment:
+      DB_HOST: omni
+      DB_PORT: "5432"
+      DB_NAME: postgres
+      DB_USER: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_SSLMODE: disable
+      PROJECT_ID: ${PROJECT_ID:?set PROJECT_ID (the Google Cloud project for Gemini)}
+      REGION: ${REGION:-us-east1}
+      GENAI_LOCATION: ${GENAI_LOCATION:-global}
+      GOOGLE_CLOUD_PROJECT: ${PROJECT_ID}
+      GOOGLE_APPLICATION_CREDENTIALS: /run/gkey.json
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MEMORY_MAINTENANCE_MODEL: ${MEMORY_MAINTENANCE_MODEL:-}
+      MEMORY_RANKING: ${MEMORY_RANKING:-ai.rank}
+      MEMORY_SERVICE_TOKEN: ${MEMORY_SERVICE_TOKEN:-}
+      MEMORY_DEFAULT_NAME: ${MEMORY_DEFAULT_NAME:-}
+      MEMORY_IDLE_SECONDS: ${MEMORY_IDLE_SECONDS:-1800}
+      HOME: /tmp
+    volumes:
+      - ${GOOGLE_KEY_FILE:-/dev/null}:/run/gkey.json:ro
+    ports:
+      - "${MEMORY_BIND:-0.0.0.0}:${MEMORY_PORT:-8765}:8765"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    mem_limit: ${MEMORY_MEM_LIMIT:-1g}
+
+volumes:
+  omni-data:
