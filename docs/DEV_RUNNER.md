@@ -107,3 +107,22 @@ uv run --extra adk --extra dev pytest
 ```
 
 Optional SQL integration: point `DEV_TEST_DSN` at a **disposable PostgreSQL 16 + pgvector** database and run `pytest tests/test_dev_runner.py -k real_sql`. These tests install a deterministic SQL ranker fixture and use scripted model responses: real migrations, SQL stores, vectors, ranges, cyclic foreign keys, snapshots and pipeline wiring; no paid API calls. Do not point them at a real benchmark database. The cloud acceptance smoke remains separate.
+
+## Run the worker on local Omni
+
+Set the [local database, Valkey, and ranking environment](MCP.md#local-alloydb-omni-and-valkey)
+and export `PROJECT_ID` for Vertex AI. Install the `vector` and `pg_trgm` extensions
+in a disposable local database and give the worker's DB user permission to create
+schemas there. The worker builds migrations 004–006 into a fresh schema for
+preparation and for each question.
+
+```bash
+uv run python -m devtools.worker --local --job /path/to/job.json \
+  --cache /path/to/private/cache --output /path/to/run
+```
+
+The worker accepts the same job JSON as the VM worker. A minimal job has a
+32-character lowercase hex `run_id`, a `history` object, a `questions` array
+without scoring labels, `mode` (`cached`, `replay`, or `fresh`), and
+`max_output_tokens`. The local shell supplies Vertex project and locations.
+Use `replay` with an existing request cache to avoid provider calls.

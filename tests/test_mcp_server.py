@@ -7,7 +7,10 @@ import pytest
 
 pytest.importorskip("mcp")
 
-from mcp_server import MemoryService, create_server, scope_from_env  # noqa: E402
+from recall_fixtures import NOW, Memories, embed  # noqa: E402
+
+from mcp_server import MemoryService, build_from_env, create_server, scope_from_env  # noqa: E402
+from recall.reranker import AlloyDBReranker  # noqa: E402
 from retain import Scope  # noqa: E402
 
 SCOPE = Scope("alice", "demo", "s1")
@@ -123,3 +126,48 @@ def test_missing_configuration_is_a_tool_error_not_a_crash():
     server = create_server(MemoryService(SCOPE, build))
     with pytest.raises(Exception, match="PROJECT_ID"):
         asyncio.run(server.call_tool("recall_context", {"query": "x"}))
+
+
+@pytest.mark.parametrize("ranking", [None, "rrf"])
+def test_backend_ranking_is_explicit(monkeypatch, ranking):
+    from google import genai
+
+    monkeypatch.setenv("PROJECT_ID", "test-project")
+    if ranking is None:
+        monkeypatch.delenv("MEMORY_RANKING", raising=False)
+    else:
+        monkeypatch.setenv("MEMORY_RANKING", ranking)
+    monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace(close=lambda: None))
+
+    system, _ = build_from_env()
+    try:
+        memories = Memories()
+        memories.fact("The club picked Inception.", scope=SCOPE)
+        recaller = system.recaller
+        recaller.store = memories.store
+        recaller.embedder = embed
+        recaller.clock = lambda: NOW
+        recaller.reflect_store = None
+
+        def rank_unavailable(*args):
+            raise RuntimeError("ai.rank unavailable")
+
+        monkeypatch.setattr(AlloyDBReranker, "_rank", rank_unavailable)
+        if ranking is None:
+            assert isinstance(recaller.reranker, AlloyDBReranker)
+            with pytest.raises(RuntimeError, match="ai.rank unavailable"):
+                recaller.recall(SCOPE, "Inception", decompose=False)
+        else:
+            assert recaller.reranker is None
+            result = recaller.recall(SCOPE, "Inception", decompose=False)
+            assert "Inception" in result.context
+    finally:
+        system.close()
+
+
+def test_invalid_ranking_is_a_configuration_error(monkeypatch):
+    monkeypatch.setenv("PROJECT_ID", "test-project")
+    monkeypatch.setenv("MEMORY_RANKING", "auto")
+
+    with pytest.raises(ValueError, match="MEMORY_RANKING"):
+        build_from_env()
