@@ -44,6 +44,7 @@ def get_valkey_client():
 
 if __name__ == "__main__":
     print(
-        f"Connecting to AlloyDB via IAM Auth ({DB_USER}) at {DB_HOST}:{DB_PORT} and Valkey at {VALKEY_HOST}:{VALKEY_PORT}..."
+        f"Connecting to AlloyDB via IAM Auth ({DB_USER}) at {DB_HOST}:{DB_PORT} "
+        f"and Valkey at {VALKEY_HOST}:{VALKEY_PORT}..."
     )
     print("Database and Valkey connection client modules loaded successfully.")

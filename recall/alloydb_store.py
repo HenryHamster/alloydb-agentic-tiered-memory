@@ -2,7 +2,6 @@
 
 import logging
 import re
-import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -10,7 +9,7 @@ from uuid import UUID
 
 from recall.config import EXPLAINING_RELATIONS, MemoryType
 from recall.models import Memory
-from recall.store import _STOPWORDS
+from recall.store import STOPWORDS
 from retain.entities import normalize_name
 from retain.models import (
     Category,
@@ -23,6 +22,7 @@ from retain.models import (
     Speaker,
     Visibility,
 )
+from shared.pg import PgReader
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ def _predicate(kind, reflect_enabled):
     return CANDIDATE_SQL + (" AND (%(tiers)s::text[] IS NULL OR 'hot' = ANY(%(tiers)s::text[]))")
 
 
-class AlloyDBRecallStore:
+class AlloyDBRecallStore(PgReader):
     """One reused connection from `conn_factory` (db_clients.get_db_connection).
 
     Read-only: each method runs one statement in a read-only transaction. All values are bound
@@ -159,17 +159,9 @@ class AlloyDBRecallStore:
     def __init__(
         self, conn_factory, *, min_entity_similarity: float = 0.6, reflect_enabled: bool = False
     ):
-        self.conn_factory = conn_factory
+        super().__init__(conn_factory)
         self.min_entity_similarity = min_entity_similarity
         self.reflect_enabled = reflect_enabled
-        self._conn = None
-        self._lock = threading.Lock()
-
-    def close(self) -> None:
-        with self._lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
 
     def search(
         self,
@@ -304,47 +296,22 @@ class AlloyDBRecallStore:
             "include_invalid": include_invalid,
         }
 
-    def _connection(self):
-        if self._conn is None or self._conn.closed:
-            conn = self.conn_factory()
-            conn.set_session(readonly=True)
+    def _configure(self, conn) -> None:
+        conn.set_session(readonly=True)
+        with conn.cursor() as cur:
+            cur.execute("SET TIME ZONE 'UTC';")
+        conn.commit()
+        try:
+            # pgvector >= 0.8: keep scanning the HNSW graph until LIMIT rows pass the
+            # user/visibility filter, instead of filtering a fixed ef_search candidate set.
             with conn.cursor() as cur:
-                cur.execute("SET TIME ZONE 'UTC';")
+                cur.execute("SET hnsw.iterative_scan = relaxed_order;")
             conn.commit()
-            try:
-                # pgvector >= 0.8: keep scanning the HNSW graph until LIMIT rows pass the
-                # user/visibility filter, instead of filtering a fixed ef_search candidate set.
-                with conn.cursor() as cur:
-                    cur.execute("SET hnsw.iterative_scan = relaxed_order;")
-                conn.commit()
-            except Exception as e:
-                conn.rollback()
-                logger.warning(
-                    "hnsw.iterative_scan unavailable; filtered vector search may miss rows: %s", e
-                )
-            self._conn = conn
-        return self._conn
-
-    def _fetch(self, sql: str, params: dict) -> list[tuple]:
-        with self._lock:
-            for attempt in range(2):
-                conn = self._connection()
-                try:
-                    with conn.cursor() as cur:
-                        cur.execute(sql, params)
-                        rows = cur.fetchall()
-                    conn.commit()
-                    return rows
-                except Exception:
-                    if conn.closed:
-                        # Connection dropped: reads are safe to retry once on a new one.
-                        self._conn = None
-                        if attempt == 0:
-                            continue
-                    else:
-                        conn.rollback()
-                    raise
-        raise AssertionError("unreachable")
+        except Exception as e:
+            conn.rollback()
+            logger.warning(
+                "hnsw.iterative_scan unavailable; filtered vector search may miss rows: %s", e
+            )
 
 
 # SQL builders. Only fixed fragments and internal names are formatted into SQL text.
@@ -563,7 +530,7 @@ def _query_grams(query: str) -> list[str]:
     for n in range(1, _MAX_GRAM_WORDS + 1):
         for start in range(len(words) - n + 1):
             gram = words[start : start + n]
-            if gram[0] not in _STOPWORDS and gram[-1] not in _STOPWORDS:
+            if gram[0] not in STOPWORDS and gram[-1] not in STOPWORDS:
                 grams.append(" ".join(gram))
     return list(dict.fromkeys(grams))
 

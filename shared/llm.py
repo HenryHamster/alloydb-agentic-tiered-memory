@@ -1,11 +1,13 @@
-"""Text generation boundary shared by the summarizer and Recall's query analysis."""
+"""Model boundary shared by every stage: text and JSON generation with retries."""
 
 import json
 import re
 import time
 from collections.abc import Callable
+from typing import TypeVar
 
 Generate = Callable[[str], str]
+T = TypeVar("T")
 
 # The one Gemini model every stage uses unless a caller passes another. Benchmark
 # metering prices it in bench/metering.py.
@@ -101,15 +103,37 @@ def backoff(attempt: int) -> float:
     return min(60, 3 * 2**attempt)
 
 
-def generate_with_retry(
-    generate: Generate, prompt: str, attempts: int = INTERACTIVE_ATTEMPTS
-) -> str:
-    """Retries rate-limit and temporary server errors with `backoff`; others raise at once."""
+def call_with_retry(call: Callable[[], T], attempts: int) -> T:
+    """Run `call`, retrying rate-limit and temporary server errors with `backoff`; other
+    errors, and the last attempt's, raise at once.
+
+    `attempts` has no default on purpose: pass INTERACTIVE_ATTEMPTS when a user is waiting,
+    RETRY_ATTEMPTS for background work (see 98a7067)."""
     for attempt in range(attempts):
         try:
-            return generate(prompt)
-        except Exception as e:
-            if not is_rate_limited(e) or attempt == attempts - 1:
+            return call()
+        except Exception as error:
+            if not is_rate_limited(error) or attempt == attempts - 1:
                 raise
             time.sleep(backoff(attempt))
     raise AssertionError("unreachable")
+
+
+def generate_with_retry(
+    generate: Generate, prompt: str, attempts: int = INTERACTIVE_ATTEMPTS
+) -> str:
+    """`generate(prompt)` under `call_with_retry`; interactive callers keep the short budget."""
+    return call_with_retry(lambda: generate(prompt), attempts)
+
+
+def generate_json(client, model: str, prompt: str, schema: dict, thinking_level: str | None):
+    """One structured Gemini request (background budget); returns the raw response."""
+    config = {
+        "response_mime_type": "application/json",
+        "response_json_schema": schema,
+        **thinking(thinking_level),
+    }
+    return call_with_retry(
+        lambda: client.models.generate_content(model=model, contents=prompt, config=config),
+        RETRY_ATTEMPTS,
+    )

@@ -3,24 +3,22 @@ over sql/004 + sql/005."""
 
 import json
 from collections.abc import Sequence
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from threading import RLock
 from typing import Protocol
 
-from psycopg2.extras import RealDictCursor
-
 from reflect.models import ConflictReview, FactState, MacroMemory, ReflectBatch, Tier
 from reflect.tiers import TierConfig, promote_on_hit
 from retain.alloydb_store import (
-    _FACT_COLUMNS,
-    _apply_supersessions,
-    _fact,
-    _insert_fact,
-    _load_facts,
-    _validate_links,
-    _vector,
+    FACT_COLUMNS,
+    apply_supersessions,
+    fact_from_row,
+    insert_fact,
+    insert_links,
+    load_facts,
+    validate_links,
+    vector_literal,
 )
 from retain.models import (
     EntityRole,
@@ -32,6 +30,7 @@ from retain.models import (
     Visibility,
 )
 from retain.store import InMemoryRetainStore
+from shared.pg import PgStore
 
 
 class ReflectStore(Protocol):
@@ -253,8 +252,9 @@ class InMemoryReflectStore:
 
 
 # Reflect reads every fact of a user, so it skips the 768-float embedding column.
-_STATE_FACT_COLUMNS = _FACT_COLUMNS.replace("f.embedding::text,", "NULL::text AS embedding,")
-assert _STATE_FACT_COLUMNS != _FACT_COLUMNS, "retain.alloydb_store._FACT_COLUMNS changed"
+_STATE_FACT_COLUMNS = FACT_COLUMNS.replace("f.embedding::text,", "NULL::text AS embedding,")
+if _STATE_FACT_COLUMNS == FACT_COLUMNS:  # checked at import, so the replace can never no-op
+    raise ImportError("retain.alloydb_store.FACT_COLUMNS no longer selects f.embedding")
 
 _MACRO_COLUMNS = """
     macro_id::text, user_id, project_id, session_id, visibility, macro_title, macro_summary,
@@ -265,8 +265,8 @@ _MACRO_COLUMNS = """
 """
 
 
-class AlloyDBReflectStore:
-    """Same connection handling as retain.alloydb_store.AlloyDBRetainStore.
+class AlloyDBReflectStore(PgStore):
+    """Connection handling is shared.pg.PgStore, as for AlloyDBRetainStore.
 
     Reflect runs as a per-user batch job; write_reflect takes
     `pg_advisory_xact_lock(hashtextextended('reflect:' || user_id, 0))` to serialize batch
@@ -274,14 +274,8 @@ class AlloyDBReflectStore:
     """
 
     def __init__(self, conn_factory, *, tier_config: TierConfig = TierConfig()):
-        self.conn_factory = conn_factory
+        super().__init__(conn_factory)
         self.tier_config = tier_config
-        self._conn = None
-
-    def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
 
     def user_facts(self, user_id):
         with self._transaction() as cur:
@@ -291,7 +285,7 @@ class AlloyDBReflectStore:
                 "WHERE f.user_id = %s GROUP BY f.fact_id ORDER BY f.fact_id",
                 (user_id,),
             )
-            return [_fact(row) for row in cur.fetchall()]
+            return [fact_from_row(row) for row in cur.fetchall()]
 
     def fact_states(self, fact_ids):
         ids = list(dict.fromkeys(fact_ids))
@@ -402,10 +396,10 @@ class AlloyDBReflectStore:
                     raise ValueError(f"Merged fact {fact.fact_id} belongs to another user")
                 if fact.embedding is None:
                     raise ValueError(f"Merged fact {fact.fact_id} has no embedding")
-                _insert_fact(cur, fact)
+                insert_fact(cur, fact)
 
             referenced_fact_ids = _referenced_fact_ids(batch)
-            facts = _load_facts(cur, referenced_fact_ids)
+            facts = load_facts(cur, referenced_fact_ids)
             missing = referenced_fact_ids - set(facts)
             if missing:
                 raise ValueError(f"Reflect batch references missing facts {sorted(missing)}")
@@ -426,7 +420,7 @@ class AlloyDBReflectStore:
                     (item.state.access_count, item.state.last_accessed_at, item.merged.fact_id),
                 )
 
-            _apply_supersessions(batch.supersessions, facts, cur)
+            apply_supersessions(batch.supersessions, facts, cur)
 
             if batch.fact_states:
                 cur.execute(
@@ -443,21 +437,8 @@ class AlloyDBReflectStore:
                 if cur.rowcount != len({state.fact_id for state in batch.fact_states}):
                     raise ValueError("Fact state update touched a missing fact")
 
-            _validate_links(batch.links, facts)
-            for link in batch.links:
-                cur.execute(
-                    "INSERT INTO memory_links (from_fact_id, to_fact_id, link_type, relation, weight) "
-                    "VALUES (%s::uuid, %s::uuid, %s, %s, %s) "
-                    "ON CONFLICT (from_fact_id, to_fact_id, relation) DO UPDATE "
-                    "SET weight = GREATEST(memory_links.weight, EXCLUDED.weight)",
-                    (
-                        link.from_fact_id,
-                        link.to_fact_id,
-                        link.link_type.value,
-                        link.relation.value,
-                        link.weight,
-                    ),
-                )
+            validate_links(batch.links, facts)
+            insert_links(cur, batch.links)
 
             for review in batch.reviews:
                 if review.user_id != user_id:
@@ -494,25 +475,6 @@ class AlloyDBReflectStore:
                     "DELETE FROM macro_memories WHERE macro_id = ANY(%s::uuid[]) AND user_id = %s",
                     (list(batch.purged_macro_ids), user_id),
                 )
-
-    @contextmanager
-    def _transaction(self):
-        conn = self._connection()
-        try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                yield cur
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            if getattr(conn, "closed", False):
-                conn.close()
-                self._conn = None
-            raise
-
-    def _connection(self):
-        if self._conn is None or getattr(self._conn, "closed", False):
-            self._conn = self.conn_factory()
-        return self._conn
 
 
 def _referenced_fact_ids(batch: ReflectBatch) -> set[str]:
@@ -597,7 +559,7 @@ def _upsert_macro(cur, macro: MacroMemory) -> None:
         "visibility": macro.visibility.value,
         "title": macro.macro_title,
         "summary": macro.macro_summary,
-        "embedding": _vector(macro.macro_embedding) if macro.macro_embedding else None,
+        "embedding": vector_literal(macro.macro_embedding) if macro.macro_embedding else None,
         "supporting": list(macro.supporting_fact_ids),
         "entities": list(macro.primary_entity_ids),
         "chains": json.dumps([list(chain) for chain in macro.causal_chain_ids]),

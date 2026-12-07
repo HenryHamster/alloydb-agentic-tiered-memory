@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from psycopg2.extras import RealDictCursor
 
@@ -16,9 +16,10 @@ def rewrite_and_decompose_query(
     llm_client: Any,
     text: str,
     active_session_id: str,
-    prev_session_id: Optional[str] = None,
-) -> List[str]:
-    """Read-Path LLM Query Normalizer & Sub-Query Decomposer using AlloyDB AI ai.generate() directly in PostgreSQL."""
+    prev_session_id: str | None = None,
+) -> list[str]:
+    """Read-path query normalizer and sub-query decomposer, run with AlloyDB AI's
+    ai.generate() inside PostgreSQL."""
     temporal_rules = build_temporal_rules_prompt(active_session_id, prev_session_id)
 
     prompt = f"""You are a query normalization and decomposition tool for an AI agent's memory retrieval system.
@@ -68,7 +69,7 @@ def rewrite_temporal_query(
     llm_client: Any,
     text: str,
     active_session_id: str,
-    prev_session_id: Optional[str] = None,
+    prev_session_id: str | None = None,
 ) -> str:
     """Backward-compatible wrapper returning first decomposed query string."""
     queries = rewrite_and_decompose_query(
@@ -83,12 +84,13 @@ def retrieve_hybrid_entities(
     user_id: str,
     active_session_id: str,
     query_text: str,
-    query_embedding: Optional[List[float]] = None,
-    prev_session_id: Optional[str] = None,
-    project_id: Optional[str] = None,
+    query_embedding: list[float] | None = None,
+    prev_session_id: str | None = None,
+    project_id: str | None = None,
     k: int = 20,
-) -> Dict[str, Any]:
-    """Queries long-term entities using Sub-Query Decomposition, metadata scope filtering, and parameterized AlloyDB hybrid search."""
+) -> dict[str, Any]:
+    """Queries long-term entities with sub-query decomposition, metadata scope filtering and
+    parameterized AlloyDB hybrid search."""
     sub_queries = rewrite_and_decompose_query(
         conn=conn,
         llm_client=llm_client,
@@ -98,7 +100,7 @@ def retrieve_hybrid_entities(
     )
     all_search_queries = list(dict.fromkeys(sub_queries + [query_text]))
 
-    retrieved_entities: Dict[str, Any] = {}
+    retrieved_entities: dict[str, Any] = {}
 
     # ai.hybrid_search() runs filter_condition as SQL text, so quote IDs as literals.
     with conn.cursor() as cur:
@@ -132,7 +134,7 @@ def retrieve_hybrid_entities(
             sq_embedding = emb_resp.embeddings[0].values
             vector_literal = f"'{sq_embedding}'::vector"
         except Exception as e:
-            logger.error(f"Failed to generate embedding for sub-query: {sq}. Error: {e}")
+            logger.error("Failed to generate embedding for sub-query: %s. Error: %s", sq, e)
             # Fallback to zero vector to prevent Postgres from crashing
             sq_embedding = [0.0] * 768
             vector_literal = f"'{sq_embedding}'::vector"

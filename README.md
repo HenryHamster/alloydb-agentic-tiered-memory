@@ -92,6 +92,8 @@ The two `test_*.py` files are **live integration demonstrations** that call clou
 | `retain/` | Retain pipeline: facts, entities, links, observations; see [Retain notes](docs/RETAIN_NOTES.md) |
 | `reflect/` | Reflect: tiers, redundancy/conflicts, macro memories; see [Reflect notes](docs/REFLECT_NOTES.md) |
 | `shared/chunking.py` | Lossless length-bounded text chunking |
+| `shared/llm.py` | Gemini calls with retry and backoff, used by every stage |
+| `shared/pg.py` | AlloyDB connection and transaction handling shared by the stores |
 | `hybrid_retriever.py` | Query decomposition and hybrid retrieval |
 | `recall/` | Recall read path and its agent tools; see [Recall notes](docs/RECALL_NOTES.md) |
 | `bench/` | LongMemEval harness for Recall; see [benchmarks](docs/BENCHMARKS.md) |

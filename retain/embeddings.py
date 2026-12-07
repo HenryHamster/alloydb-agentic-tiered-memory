@@ -1,10 +1,9 @@
 """Fact and observation embeddings for the schema's 768-dimensional vectors."""
 
 import math
-import time
 from collections.abc import Callable, Sequence
 
-from shared.llm import RETRY_ATTEMPTS, backoff, is_rate_limited
+from shared.llm import RETRY_ATTEMPTS, call_with_retry
 
 Embedder = Callable[[Sequence[str]], list[list[float]]]
 EMBEDDING_DIMENSIONS = 768
@@ -26,22 +25,32 @@ class GeminiEmbedder:
             raise ValueError("Embedding inputs must be nonempty strings")
         vectors = []
         for start in range(0, len(texts), self.batch_size):
-            batch = texts[start : start + self.batch_size]
-            response = self._embed(batch)
+            batch = list(texts[start : start + self.batch_size])
+            response = call_with_retry(
+                lambda batch=batch: self.client.models.embed_content(
+                    model=self.model, contents=batch
+                ),
+                RETRY_ATTEMPTS,
+            )
             embeddings = getattr(response, "embeddings", None)
             if not isinstance(embeddings, (list, tuple)) or len(embeddings) != len(batch):
                 raise ValueError("Gemini must return one embedding per input")
             vectors.extend(_validate_vector(getattr(item, "values", None)) for item in embeddings)
         return vectors
 
-    def _embed(self, batch):
-        for attempt in range(RETRY_ATTEMPTS):
-            try:
-                return self.client.models.embed_content(model=self.model, contents=list(batch))
-            except Exception as error:
-                if not is_rate_limited(error) or attempt == RETRY_ATTEMPTS - 1:
-                    raise
-                time.sleep(backoff(attempt))
+
+def embed_each(embedder: Embedder, texts: Sequence[str]) -> list[tuple[float, ...]]:
+    """Exactly one vector per text, as tuples (the records are frozen)."""
+    vectors = embedder(texts) if texts else []
+    if len(vectors) != len(texts):
+        raise ValueError("Embedder must return one vector per input")
+    return [tuple(vector) for vector in vectors]
+
+
+def cosine(left: Sequence[float], right: Sequence[float]) -> float:
+    """Cosine similarity; 0.0 when either vector is zero."""
+    norm = math.sqrt(sum(x * x for x in left) * sum(y * y for y in right))
+    return sum(x * y for x, y in zip(left, right, strict=True)) / norm if norm else 0.0
 
 
 def _validate_vector(values):

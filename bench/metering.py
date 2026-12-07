@@ -106,7 +106,8 @@ class Ledger:
         with self.lock:
             if self.state["accounted_usd"] + amount > self.state["limit_usd"]:
                 raise BudgetStop(
-                    f"Allowance insufficient before {kind}: {self.state['accounted_usd']:.4f} + {amount:.4f}"
+                    f"Allowance insufficient before {kind}: "
+                    f"{self.state['accounted_usd']:.4f} + {amount:.4f}"
                 )
             self.state["accounted_usd"] += amount
             self.state["calls"] += 1

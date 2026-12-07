@@ -269,8 +269,8 @@ def build_memory_system(
         strict=strict,
         config=recall_config,
     )
-    recaller.generate = GeminiGenerator(generation_client, model=model)
     generate = GeminiGenerator(generation_client, model=model)
+    recaller.generate = generate
     return TieredMemory(
         retainer=retainer,
         recaller=recaller,
