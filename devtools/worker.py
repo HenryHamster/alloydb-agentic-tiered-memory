@@ -197,6 +197,10 @@ class CloudBackend:
             else partial(get_db_connection, credentials=compute_engine.Credentials())
         )
         self.recall_config = RecallConfig.from_env() if local else RecallConfig()
+        provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
+        if local and provider != "gemini":
+            # The request cache and metering understand Gemini calls only.
+            raise ValueError("The dev runner supports LLM_PROVIDER=gemini only")
         self.valkey = PrefixedValkey(get_valkey_client(), run_id)
         self.valkey.client.ping()
         self.cache, self.models, self.source, self.clock = cache, models, source, clock

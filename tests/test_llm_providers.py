@@ -620,7 +620,7 @@ def test_provider_factory_constructs_only_the_selected_client(
     load.assert_called_once_with(name)
     create = getattr(sdk, client_class)
     assert client is create.return_value
-    create.assert_called_once_with(api_key="dummy", max_retries=0, timeout=90.0)
+    create.assert_called_once_with(api_key="dummy", max_retries=0, timeout=600.0)
     assert isinstance(provider, generator_class)
     assert provider.model == "chosen-model"
     google.assert_not_called()

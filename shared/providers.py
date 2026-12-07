@@ -356,9 +356,9 @@ def provider_from_env(project, *, env=None, use_legacy_gemini_model=False):
     except ImportError:
         raise RuntimeError(f"Install the {name} extra to use LLM_PROVIDER={name}") from None
     if name == "anthropic":
-        client = sdk.Anthropic(api_key=key, max_retries=0, timeout=90.0)
+        client = sdk.Anthropic(api_key=key, max_retries=0, timeout=600.0)
         return AnthropicGenerator(
             client, model=model, connection_error=sdk.APIConnectionError
         ), client
-    client = sdk.OpenAI(api_key=key, max_retries=0, timeout=90.0)
+    client = sdk.OpenAI(api_key=key, max_retries=0, timeout=600.0)
     return OpenAIGenerator(client, model=model, connection_error=sdk.APIConnectionError), client
