@@ -347,8 +347,45 @@ def build_memory_system(
     )
 
 
-def build_memory_system_from_env(*, use_legacy_gemini_model=False):
-    """Share startup configuration between the CLI and MCP. The caller closes both SDKs."""
+# Settings for chat clients (Claude Code, Hermes) talking to the memory service: store only the
+# conversation, cap long turns, build observations every 10 turns of a session on a cheaper model
+# with at most 8 summaries per run, and let the calling agent analyse its own recall queries.
+SERVICE_MAINTENANCE_EVERY = 10
+SERVICE_MAX_OBSERVATION_GROUPS = 8
+GEMINI_MAINTENANCE_MODEL = "gemini-3.5-flash-lite"
+
+
+def service_settings(maintenance_provider=None, maintenance_thinking="minimal"):
+    """Keyword arguments for build_memory_system that give the service behaviour."""
+    return dict(
+        conversation_only=True,
+        assistant_chars=ASSISTANT_CHARS,
+        user_chars=USER_CHARS,
+        retain_config=RetainConfig(maintenance_every=SERVICE_MAINTENANCE_EVERY),
+        maintenance_provider=maintenance_provider,
+        maintenance_thinking=maintenance_thinking,
+        max_observation_groups=SERVICE_MAX_OBSERVATION_GROUPS,
+        analyze_queries=False,
+    )
+
+
+def maintenance_provider_from_env(project, provider, generation_client, env=None):
+    """The cheaper model for observations: MEMORY_MAINTENANCE_MODEL from the same provider, or
+    gemini-3.5-flash-lite when the provider is Gemini. Returns (provider, thinking level)."""
+    env = os.environ if env is None else env
+    model = env.get("MEMORY_MAINTENANCE_MODEL", "").strip()
+    if isinstance(provider, GeminiGenerator):
+        return GeminiGenerator(generation_client, model=model or GEMINI_MAINTENANCE_MODEL), (
+            env.get("MEMORY_MAINTENANCE_THINKING", "minimal").strip() or None
+        )
+    if not model:
+        return None, "low"
+    return type(provider)(generation_client, model=model), "low"
+
+
+def build_memory_system_from_env(*, use_legacy_gemini_model=False, service=False):
+    """Share startup configuration between the CLI, MCP and the memory service (service=True
+    applies service_settings). The caller closes both SDKs."""
     from google import genai
 
     from db_clients import get_db_connection
@@ -365,12 +402,18 @@ def build_memory_system_from_env(*, use_legacy_gemini_model=False):
             vertexai=True, project=project, location=os.getenv("REGION", "us-east1")
         )
         startup.callback(embedding.close)
+        settings = {}
+        if service:
+            settings = service_settings(
+                *maintenance_provider_from_env(project, provider, generation)
+            )
         system = build_memory_system(
             get_db_connection,
             embedding_client=embedding,
             model=provider.model,
             recall_config=RecallConfig.from_env(),
             provider=provider,
+            **settings,
         )
         startup.pop_all()
     return system, (generation, embedding)

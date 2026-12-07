@@ -281,6 +281,16 @@ class Retainer:
             # The round is already stored; maintenance retries after the next N rounds.
             logger.warning("Retain maintenance failed for %s", scope, exc_info=True)
 
+    def rounds_since_maintenance(self, scope: Scope) -> int:
+        """Rounds retained for `scope` since its last maintenance run (in this process)."""
+        return self._rounds_since_maintenance.get(scope, 0)
+
+    def flush_maintenance(self, scope: Scope) -> list[Observation]:
+        """Run the pending maintenance for `scope` now (e.g. when its session went idle before
+        reaching maintenance_every rounds) and restart its count."""
+        self._rounds_since_maintenance.pop(scope, None)
+        return self.consolidate(scope)
+
     def consolidate(self, reader: Scope) -> list[Observation]:
         """Periodic observation pass (proposal step 4); a no-op without a builder.
 
