@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from typing import Protocol
 
-from retain.code_facts import link_rounds, tool_call_facts, tool_result_facts, unrecorded_messages
+from retain import code_facts
 from retain.models import (
     Category,
     Chunk,
@@ -199,7 +199,6 @@ class GeminiFactExtractor:
         self.keep_unrecorded_user_messages = keep_unrecorded_user_messages
         self.tool_result_facts = tool_result_facts
         self.link_rounds = link_rounds
-        self._prompt = _PROMPT % (_TOOL_RESULT_NOTE if tool_result_facts else "")
         # Blocked requests by block reason over this extractor's lifetime. A block does not
         # fail Retain, so callers read this to report the facts that were never extracted.
         self.blocked = Counter()
@@ -215,17 +214,25 @@ class GeminiFactExtractor:
             raise ValueError("Chunk IDs must be unique")
 
         output = self._model_facts(chunks)
-        calls = tool_call_facts(chunks, len(output), self.source_dates_known)
+        calls = code_facts.tool_call_facts(chunks, len(output), self.source_dates_known)
         output += calls
         results = []
         if self.tool_result_facts:
-            results = tool_result_facts(chunks, len(output), self.source_dates_known)
+            results = code_facts.tool_result_facts(chunks, len(output), self.source_dates_known)
             output += results
         if self.keep_unrecorded_user_messages:
-            output += unrecorded_messages(chunks, output, len(output))
+            output += code_facts.unrecorded_messages(chunks, output, len(output))
         if self.link_rounds:
-            output = link_rounds(output, chunks, {f.key for f in calls}, {f.key for f in results})
+            output = code_facts.link_rounds(
+                output, chunks, {f.key for f in calls}, {f.key for f in results}
+            )
         return output
+
+    @property
+    def _prompt(self):
+        # Read per request, not cached: callers change extractor settings after __init__
+        # (bench/mem2act.py, devtools/worker.py), and the prompt must match tool_result_facts.
+        return _PROMPT % (_TOOL_RESULT_NOTE if self.tool_result_facts else "")
 
     def _model_facts(self, chunks):
         """The model's valid facts over every request, keyed 0..n-1 in order."""

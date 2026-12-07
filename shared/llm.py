@@ -103,9 +103,12 @@ def backoff(attempt: int) -> float:
     return min(60, 3 * 2**attempt)
 
 
-def call_with_retry(call: Callable[[], T], attempts: int = RETRY_ATTEMPTS) -> T:
+def call_with_retry(call: Callable[[], T], attempts: int) -> T:
     """Run `call`, retrying rate-limit and temporary server errors with `backoff`; other
-    errors, and the last attempt's, raise at once."""
+    errors, and the last attempt's, raise at once.
+
+    `attempts` has no default on purpose: pass INTERACTIVE_ATTEMPTS when a user is waiting,
+    RETRY_ATTEMPTS for background work (see 98a7067)."""
     for attempt in range(attempts):
         try:
             return call()
@@ -131,5 +134,6 @@ def generate_json(client, model: str, prompt: str, schema: dict, thinking_level:
         **thinking(thinking_level),
     }
     return call_with_retry(
-        lambda: client.models.generate_content(model=model, contents=prompt, config=config)
+        lambda: client.models.generate_content(model=model, contents=prompt, config=config),
+        RETRY_ATTEMPTS,
     )

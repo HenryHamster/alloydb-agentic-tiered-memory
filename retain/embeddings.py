@@ -3,7 +3,7 @@
 import math
 from collections.abc import Callable, Sequence
 
-from shared.llm import call_with_retry
+from shared.llm import RETRY_ATTEMPTS, call_with_retry
 
 Embedder = Callable[[Sequence[str]], list[list[float]]]
 EMBEDDING_DIMENSIONS = 768
@@ -29,7 +29,8 @@ class GeminiEmbedder:
             response = call_with_retry(
                 lambda batch=batch: self.client.models.embed_content(
                     model=self.model, contents=batch
-                )
+                ),
+                RETRY_ATTEMPTS,
             )
             embeddings = getattr(response, "embeddings", None)
             if not isinstance(embeddings, (list, tuple)) or len(embeddings) != len(batch):
