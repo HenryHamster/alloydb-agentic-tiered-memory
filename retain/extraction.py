@@ -1345,3 +1345,25 @@ def _parse_row(row, key, chunks, *, source_dates_known=True):
         caused_by=tuple(row["caused_by"]),
         updates=row["updates"],
     )
+
+
+class SessionFactsAsProject:
+    """Wrap a FactExtractor so facts it tags session-visible are stored project-visible.
+
+    Retain keeps each conversation as its own session, but a long-term memory is read from other
+    sessions (the memory service recalls across all of a memory's sessions; the benchmark asks
+    from a fresh one), where a session-visible fact could never be recalled."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def extract(self, chunks):
+        return [
+            dataclasses.replace(fact, visibility=Visibility.PROJECT)
+            if fact.visibility == Visibility.SESSION
+            else fact
+            for fact in self.inner.extract(chunks)
+        ]

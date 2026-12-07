@@ -9,6 +9,7 @@ REST (JSON), used by the Claude Code Stop hook, the Hermes provider and the inst
     POST /v1/memories/{name}/recall           search with agent-supplied query analysis
     GET  /v1/memories/{name}/episodes/{id}    original conversation round
     GET  /v1/status                           queue and worker counters
+    POST /v1/requeue             {memory?}    retry failed turns (all, or one memory's)
 
 MCP (streamable HTTP) at /mcp. The memory comes from the X-Memory-Name header or ?memory=,
 the project from X-Memory-Project or ?project=, else MEMORY_DEFAULT_NAME.
@@ -179,6 +180,10 @@ def create_server(service: MemoryService, *, default_memory: str | None = None) 
     def status(request, body):
         return service.status()
 
+    @route("/v1/requeue", ["POST"])
+    def requeue(request, body):
+        return {"requeued": service.requeue_failed(body.get("memory"))}
+
     @route("/v1/memories", ["GET"])
     def memories(request, body):
         return {"memories": service.list_memories()}
@@ -208,7 +213,7 @@ def create_server(service: MemoryService, *, default_memory: str | None = None) 
             time_range=body.get("time_range"),
             entities=body.get("entities"),
             wants_list=body.get("wants_list", False),
-            max_tokens=body.get("max_tokens", 2048),
+            max_tokens=body.get("max_tokens") or 2048,
             project=body.get("project"),
             session_id=body.get("session_id"),
         )
@@ -252,8 +257,12 @@ def build_service_from_env() -> MemoryService:
     from tiered_memory import build_memory_system_from_env
 
     def build():
+        from retain.extraction import SessionFactsAsProject
+
         system, clients = build_memory_system_from_env(service=True)
-        system._service_clients = clients  # closed with the process
+        system._service_clients = clients  # closed with the system (MemoryService._reset)
+        # Each client session is its own Retain session, but recall reads across sessions.
+        system.retainer.extractor = SessionFactsAsProject(system.retainer.extractor)
         return system
 
     return MemoryService(

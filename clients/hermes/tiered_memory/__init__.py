@@ -35,6 +35,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+try:  # POSIX; on Windows only the in-process lock applies
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -48,6 +53,14 @@ logger = logging.getLogger(__name__)
 
 TIMEOUT = 10.0
 MAX_PENDING = 500
+# One lock for every provider instance in the process (a Hermes gateway runs several chats);
+# the file lock below covers other processes sharing the same HERMES_HOME.
+_PENDING_LOCK = threading.Lock()
+
+
+class PermanentError(RuntimeError):
+    """The service rejected the request (4xx other than 408/429): resending will not help."""
+
 
 RECALL_SCHEMA = {
     "name": "memory_recall",
@@ -147,7 +160,6 @@ class TieredMemoryProvider(MemoryProvider):
         self._session_id = ""
         self._writes = True
         self._pending_path: Path | None = None
-        self._lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -168,7 +180,11 @@ class TieredMemoryProvider(MemoryProvider):
     def get_config_schema(self) -> List[Dict[str, Any]]:
         return [
             {"key": "url", "description": "Memory service URL", "default": "http://localhost:8765"},
-            {"key": "memory", "description": "Memory to attach to (created on first use)", "required": True},
+            {
+                "key": "memory",
+                "description": "Memory to attach to (created on first use)",
+                "required": True,
+            },
             {
                 "key": "token",
                 "description": "Memory service token (deploy/local/.env on the server)",
@@ -188,7 +204,11 @@ class TieredMemoryProvider(MemoryProvider):
         self._session_id = session_id or "hermes"
         # Cron and subagent contexts must not write into the user's memory.
         self._writes = kwargs.get("agent_context", "primary") in ("primary", "")
-        home = kwargs.get("hermes_home") or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+        home = (
+            kwargs.get("hermes_home")
+            or os.environ.get("HERMES_HOME")
+            or str(Path.home() / ".hermes")
+        )
         self._pending_path = Path(home) / "tiered_memory_pending.jsonl"
 
     def on_session_switch(self, new_session_id: str, **kwargs) -> None:
@@ -203,7 +223,9 @@ class TieredMemoryProvider(MemoryProvider):
 
     # -- retain ---------------------------------------------------------------------------------
 
-    def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "", **_) -> None:
+    def sync_turn(
+        self, user_content: str, assistant_content: str, *, session_id: str = "", **_
+    ) -> None:
         if not self._writes or not self._memory:
             return
         if not (user_content or "").strip() or not (assistant_content or "").strip():
@@ -218,7 +240,7 @@ class TieredMemoryProvider(MemoryProvider):
                 "at": datetime.now(timezone.utc).isoformat(),
             },
         }
-        with self._lock:
+        with self._pending_locked():
             batch = self._read_pending() + [turn]
             unsent = []
             for session_key in dict.fromkeys(item["session_id"] for item in batch):
@@ -232,10 +254,44 @@ class TieredMemoryProvider(MemoryProvider):
                             "turns": [item["turn"] for item in group],
                         },
                     )
-                except Exception as error:  # noqa: BLE001 - keep for the next turn
+                except PermanentError as error:
+                    logger.warning(
+                        "tiered_memory: the service rejected %d turns (%s); dropped",
+                        len(group),
+                        error,
+                    )
+                except Exception as error:  # noqa: BLE001 - outage: keep for the next turn
                     logger.warning("tiered_memory: could not save turns (%s); will retry", error)
                     unsent.extend(group)
             self._write_pending(unsent[-MAX_PENDING:])
+
+    def _pending_locked(self):
+        """Process-wide lock plus an flock on a lock file next to the spool."""
+        provider = self
+
+        class _Locked:
+            def __enter__(self):
+                _PENDING_LOCK.acquire()
+                self.handle = None
+                try:
+                    if fcntl is not None and provider._pending_path is not None:
+                        provider._pending_path.parent.mkdir(parents=True, exist_ok=True)
+                        self.handle = open(provider._pending_path.with_suffix(".lock"), "a")
+                        fcntl.flock(self.handle, fcntl.LOCK_EX)
+                except Exception:
+                    _PENDING_LOCK.release()
+                    raise
+                return self
+
+            def __exit__(self, *exc):
+                try:
+                    if self.handle is not None:
+                        fcntl.flock(self.handle, fcntl.LOCK_UN)
+                        self.handle.close()
+                finally:
+                    _PENDING_LOCK.release()
+
+        return _Locked()
 
     def _read_pending(self) -> list[dict]:
         if not self._pending_path or not self._pending_path.exists():
@@ -255,7 +311,7 @@ class TieredMemoryProvider(MemoryProvider):
             self._pending_path.unlink(missing_ok=True)
             return
         self._pending_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._pending_path.with_suffix(".tmp")
+        tmp = self._pending_path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text("".join(json.dumps(item) + "\n" for item in items), encoding="utf-8")
         os.replace(tmp, self._pending_path)
 
@@ -267,7 +323,9 @@ class TieredMemoryProvider(MemoryProvider):
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if not self._memory:
-            return json.dumps({"error": "memory is not configured (memory.tiered_memory in config.yaml)"})
+            return json.dumps(
+                {"error": "memory is not configured (memory.tiered_memory in config.yaml)"}
+            )
         try:
             name = urllib.parse.quote(self._memory)
             if tool_name == "memory_recall":
@@ -279,7 +337,10 @@ class TieredMemoryProvider(MemoryProvider):
                 body["session_id"] = self._session_id
                 result = self._post(f"/v1/memories/{name}/recall", body)
                 return json.dumps(
-                    {key: result.get(key) for key in ("context", "memories_found", "time_window", "warnings")}
+                    {
+                        key: result.get(key)
+                        for key in ("context", "memories_found", "time_window", "warnings")
+                    }
                 )
             if tool_name == "memory_get_episode":
                 episode = urllib.parse.quote(str(args.get("episode_id", "")), safe="")
@@ -308,6 +369,8 @@ class TieredMemoryProvider(MemoryProvider):
                 return json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
             detail = error.read().decode(errors="replace")[:300]
+            if 400 <= error.code < 500 and error.code not in (408, 429):
+                raise PermanentError(f"HTTP {error.code}: {detail}") from None
             raise RuntimeError(f"HTTP {error.code}: {detail}") from None
 
 

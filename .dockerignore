@@ -1,8 +1,11 @@
 .git
 .venv
 **/__pycache__
-.env
-dev.config.json
+**/.env
+**/.env.*
+**/*key*.json
+**/credentials*.json
+**/dev.config.json
 experiments
 benchmark-kit
 bench/results

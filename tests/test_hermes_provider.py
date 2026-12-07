@@ -24,13 +24,20 @@ def server():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if state["up"] == "400":
+                self.send_response(400)
+                self.end_headers()
+                return
             if not state["up"]:
                 self.send_response(503)
                 self.end_headers()
                 return
             received.append((self.path, self.headers.get("Authorization"), body))
-            reply = {"queued": len(body.get("turns", []))} if self.path.endswith("/turns") else {
-                "context": "[LONG-TERM MEMORY]\nx", "memories_found": 1, "memory": "m"}
+            reply = (
+                {"queued": len(body.get("turns", []))}
+                if self.path.endswith("/turns")
+                else {"context": "[LONG-TERM MEMORY]\nx", "memories_found": 1, "memory": "m"}
+            )
             data = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
@@ -80,7 +87,35 @@ def test_recall_tool_and_no_writes_from_cron(server, monkeypatch, tmp_path):
     p = provider(monkeypatch, tmp_path, url, agent_context="cron")
     p.sync_turn("cron prompt", "cron reply")
     assert received == []
-    out = json.loads(p.handle_tool_call("memory_recall", {"query": "db?", "queries": ["database"], "time_range": ""}))
+    out = json.loads(
+        p.handle_tool_call(
+            "memory_recall", {"query": "db?", "queries": ["database"], "time_range": ""}
+        )
+    )
     assert out["memories_found"] == 1
     assert received[-1][2] == {"query": "db?", "queries": ["database"], "session_id": "s1"}
     assert p.prefetch("anything") == ""
+
+
+def test_rejected_turns_are_dropped_not_retried(server, monkeypatch, tmp_path):
+    url, received, state = server
+    p = provider(monkeypatch, tmp_path, url)
+    state["up"] = "400"
+    p.sync_turn("bad", "reply")
+    assert not (tmp_path / "tiered_memory_pending.jsonl").exists()
+
+
+def test_concurrent_chats_never_lose_spooled_turns(server, monkeypatch, tmp_path):
+    url, received, state = server
+    providers = [provider(monkeypatch, tmp_path, url) for _ in range(4)]
+    state["up"] = False
+    threads = [
+        threading.Thread(target=lambda p=p, i=i: [p.sync_turn(f"u{i}-{k}", "r") for k in range(10)])
+        for i, p in enumerate(providers)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    lines = (tmp_path / "tiered_memory_pending.jsonl").read_text().splitlines()
+    assert len(lines) == 40

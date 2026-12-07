@@ -757,3 +757,29 @@ def test_invalid_gemini_candidate_leaves_the_episode_retryable(finish_reason, te
     assert store.facts[fact.fact_id] == fact
     assert store.retained == {document.document_id for document in result.batch.documents}
     assert call.call_count == 2
+
+
+def test_session_facts_are_stored_memory_wide_so_other_sessions_recall_them():
+    """The memory service reads from other sessions than the one a turn was saved in, so
+    session-visible model facts and the verbatim fallback facts must be widened."""
+    from retain.extraction import SessionFactsAsProject
+    from retain.models import Visibility, is_visible
+
+    client = gemini_returning(
+        json.dumps([fact_row(visibility="session"), fact_row(visibility="global")])
+    )
+    inner = GeminiFactExtractor(client, keep_unrecorded_user_messages=True)
+    raw = inner.extract(
+        chunks("I prefer Python only for embedded tasks. Also: zebra-17 is the build id.")
+    )
+    assert any(f.visibility == Visibility.SESSION for f in raw)
+    client.models.generate_content.reset_mock()
+    facts = SessionFactsAsProject(inner).extract(
+        chunks("I prefer Python only for embedded tasks. Also: zebra-17 is the build id.")
+    )
+    assert facts and all(f.visibility != Visibility.SESSION for f in facts)
+    origin, other_session = (
+        Scope("user-a", "project-a", "session-a"),
+        Scope("user-a", "project-a", "next"),
+    )
+    assert all(is_visible(f.visibility, origin, other_session) for f in facts)

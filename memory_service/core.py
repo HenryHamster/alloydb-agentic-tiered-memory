@@ -26,8 +26,13 @@ logger = logging.getLogger("memory_service")
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
 FIELD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,199}")
-MAX_ATTEMPTS = 3
-RETRY_SECONDS = 120  # wait 2, then 4 minutes before retrying a failed turn
+MAX_ATTEMPTS = 3  # permanent errors (bad model output, a bug) before a turn is marked failed
+RETRY_SECONDS = 120  # wait 2, then 4 minutes after a permanent error
+# Transient errors (database or network down, quota, 5xx) back off 1, 2, 4 ... minutes up to an
+# hour between tries and only give up after TRANSIENT_GIVE_UP_HOURS since the turn was queued.
+TRANSIENT_FIRST_SECONDS = 60
+TRANSIENT_MAX_SECONDS = 3600
+TRANSIENT_GIVE_UP_HOURS = 48
 MAX_TURN_CHARS = 400_000  # stored as sent; Retain caps what it reads
 SQL = Path(__file__).resolve().parent.parent / "sql"
 # 002 and 003 register a model and trigger embeddings inside AlloyDB; the service embeds itself.
@@ -37,6 +42,7 @@ MIGRATIONS = (
     "005_reflect_schema.sql",
     "006_document_embeddings.sql",
     "007_memory_service.sql",
+    "008_memory_service_retries.sql",
 )
 AUTOCOMMIT = {"006_document_embeddings.sql"}  # CREATE INDEX CONCURRENTLY
 
@@ -118,6 +124,7 @@ class Turn:
     assistant_text: str
     occurred_at: datetime
     attempts: int
+    retries: int = 0
 
 
 class MemoryService:
@@ -139,7 +146,7 @@ class MemoryService:
     ):
         self.connect = connect
         self._build = build
-        self._system = None
+        self._systems: dict[str, Any] = {}  # "retain" (worker) and "recall" (requests)
         self._recall_lock = threading.Lock()
         self._build_lock = threading.Lock()
         self.idle_seconds = idle_seconds
@@ -153,21 +160,28 @@ class MemoryService:
 
     # -- system lifecycle ----------------------------------------------------------------------
 
-    def system(self):
+    def system(self, role: str = "retain"):
+        """The worker and recall requests each get their own system (own DB connections), so a
+        failure on one side never closes the other's connection mid-transaction."""
         with self._build_lock:
-            if self._system is None:
-                self._system = self._build()
-            return self._system
+            if self._systems.get(role) is None:
+                self._systems[role] = self._build()
+            return self._systems[role]
 
-    def _reset(self):
-        """Drop the system after a connection error; the next call reconnects."""
+    def _reset(self, role: str | None = None):
+        """Drop a system (both when role is None) after a connection error; the next call
+        reconnects."""
         with self._build_lock:
-            system, self._system = self._system, None
-        if system is not None:
-            try:
-                system.close()
-            except Exception:
-                logger.debug("Closing a broken memory system failed", exc_info=True)
+            roles = [role] if role else list(self._systems)
+            dropped = [self._systems.pop(r, None) for r in roles]
+        for system in dropped:
+            if system is None:
+                continue
+            for thing in (system, *getattr(system, "_service_clients", ())):
+                try:
+                    thing.close()
+                except Exception:
+                    logger.debug("Closing a broken memory system failed", exc_info=True)
 
     # -- memories ------------------------------------------------------------------------------
 
@@ -297,7 +311,7 @@ class MemoryService:
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT id, memory, episode_id, client, project, session_id, user_text,
-                              assistant_text, occurred_at, attempts
+                              assistant_text, occurred_at, attempts, retries
                        FROM memory_turns WHERE status = 'pending' AND next_attempt_at <= now()
                        ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"""
                 )
@@ -307,10 +321,21 @@ class MemoryService:
             conn.close()
         return Turn(*row) if row else None
 
-    def _finish(self, turn: Turn, *, facts=None, error=None):
+    def _finish(self, turn: Turn, *, facts=None, error=None, transient=False):
         if error is None:
             sql = "UPDATE memory_turns SET status='done', done_at=now(), facts=%s WHERE id=%s"
             args = (facts, turn.id)
+        elif transient:
+            # An outage does not use up attempts; back off to an hour and give up only after
+            # TRANSIENT_GIVE_UP_HOURS (requeue_failed or a restart brings such turns back).
+            delay = min(TRANSIENT_FIRST_SECONDS * 2 ** min(turn.retries, 12), TRANSIENT_MAX_SECONDS)
+            sql = (
+                "UPDATE memory_turns SET retries=retries+1, error=%s, "
+                "status = CASE WHEN queued_at < now() - make_interval(hours => %s) "
+                "THEN 'failed' ELSE 'pending' END, "
+                "next_attempt_at = now() + make_interval(secs => %s) WHERE id=%s"
+            )
+            args = (error[:2000], TRANSIENT_GIVE_UP_HOURS, delay, turn.id)
         else:
             status = "failed" if turn.attempts + 1 >= MAX_ATTEMPTS else "pending"
             sql = (
@@ -318,7 +343,26 @@ class MemoryService:
                 "next_attempt_at = now() + make_interval(secs => %s) WHERE id=%s"
             )
             args = (status, error[:2000], RETRY_SECONDS * (turn.attempts + 1), turn.id)
-        self._query(sql, args, fetch=False)
+        try:
+            self._query(sql, args, fetch=False)
+        except Exception as db_error:  # the DB itself is down: the turn stays pending
+            logger.warning("Could not record the retain result for turn %s (%s)", turn.id, db_error)
+            raise
+
+    def requeue_failed(self, name: str | None = None) -> int:
+        """Put failed turns (all, or one memory's) back in the queue with fresh attempts."""
+        sql = (
+            "UPDATE memory_turns SET status='pending', attempts=0, retries=0, "
+            "next_attempt_at=now() WHERE status='failed'"
+        )
+        args: tuple = ()
+        if name:
+            sql += " AND memory=%s"
+            args = (memory_name(name),)
+        rows = self._query(sql + " RETURNING id", args)
+        if rows:
+            self._wake.set()
+        return len(rows)
 
     def retain_one(self) -> bool:
         """Retain the oldest pending turn; False when the queue is empty."""
@@ -335,11 +379,17 @@ class MemoryService:
                 episode_id=f"{turn.memory}:{turn.episode_id}",
             )
         except Exception as error:  # noqa: BLE001 - recorded on the turn and retried
-            logger.warning("Retain failed for turn %s", turn.id, exc_info=True)
+            transient = _is_transient(error)
+            logger.warning(
+                "Retain failed for turn %s (%s)",
+                turn.id,
+                "will retry" if transient else "error",
+                exc_info=True,
+            )
             self.stats["failed"] += 1
             if _is_connection_error(error):
-                self._reset()
-            self._finish(turn, error=f"{type(error).__name__}: {error}")
+                self._reset("retain")
+            self._finish(turn, error=f"{type(error).__name__}: {error}", transient=transient)
             return True
         self.stats["retained"] += 1
         self._last_turn[scope] = self.clock()
@@ -349,9 +399,10 @@ class MemoryService:
     def flush_idle(self, *, force=False) -> int:
         """Build observations for sessions idle for idle_seconds with turns not yet maintained.
         Returns the number of sessions flushed."""
-        if self._system is None:
+        system = self._systems.get("retain")
+        if system is None:
             return 0
-        retainer = self._system.retainer
+        retainer = system.retainer
         now, flushed = self.clock(), 0
         for scope, last in list(self._last_turn.items()):
             if not force and now - last < self.idle_seconds:
@@ -366,7 +417,7 @@ class MemoryService:
             except Exception as error:  # noqa: BLE001
                 logger.warning("Idle maintenance failed for %s", scope, exc_info=True)
                 if _is_connection_error(error):
-                    self._reset()
+                    self._reset("retain")
         return flushed
 
     def run_worker(self):
@@ -378,7 +429,7 @@ class MemoryService:
             except Exception as error:  # noqa: BLE001 - the worker must survive DB restarts
                 logger.warning("Memory worker error", exc_info=True)
                 if _is_connection_error(error):
-                    self._reset()
+                    self._reset("retain")
                 self._stop.wait(5)
             self._wake.wait(self.poll_seconds)
             self._wake.clear()
@@ -429,15 +480,18 @@ class MemoryService:
             entities=_strings(entities, "entities"),
             wants_list=bool(wants_list),
         )
-        max_tokens = max(256, min(int(max_tokens or 2048), 8192))
+        try:
+            max_tokens = max(256, min(int(max_tokens or 2048), 8192))
+        except (TypeError, ValueError):
+            raise BadRequest("max_tokens must be a number") from None
         with self._recall_lock:
             try:
-                context = self.system().context(
+                context = self.system("recall").context(
                     scope, query.strip(), query_time=now, max_tokens=max_tokens, plan=plan
                 )
             except Exception as error:
                 if _is_connection_error(error):
-                    self._reset()
+                    self._reset("recall")
                 raise
         result = context.recall
         return {
@@ -455,7 +509,7 @@ class MemoryService:
 
         name = memory_name(name)
         with self._recall_lock:
-            recaller = self.system().recaller
+            recaller = self.system("recall").recaller
             return make_recall_tool_functions(recaller, self.scope(name, project, "recall"))[tool](
                 *args
             )
@@ -483,6 +537,29 @@ def _timestamp(value) -> datetime:
     except ValueError:
         raise BadRequest(f"Invalid timestamp {value!r}; use ISO 8601") from None
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+TRANSIENT_NAMES = (
+    "ServerError", "ServiceUnavailable", "ResourceExhausted", "DeadlineExceeded", "Timeout",
+    "Connect", "RemoteProtocolError", "TooManyRequests", "InternalServerError",
+)  # fmt: skip
+
+
+def _is_transient(error: BaseException) -> bool:
+    """An outage that may pass by itself (DB or network down, rate limit, 5xx), as opposed to an
+    error that will repeat on the same input."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if _is_connection_error(error) or isinstance(error, (ConnectionError, TimeoutError)):
+            return True
+        code = getattr(error, "code", None) or getattr(error, "status_code", None)
+        if isinstance(code, int) and (code in (408, 429) or code >= 500):
+            return True
+        if any(part in type(error).__name__ for part in TRANSIENT_NAMES):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def _is_connection_error(error: BaseException) -> bool:

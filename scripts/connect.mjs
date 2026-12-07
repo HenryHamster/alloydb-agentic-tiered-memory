@@ -11,7 +11,7 @@
 // only (`claude plugin ... --scope local`).
 // Two clients that name the same memory share it.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,12 +78,13 @@ async function main() {
     return;
   }
 
-  const memory = (args.memory || settings.env?.MEMORY_NAME || userInfo().username).toLowerCase();
+  const memory = (args.memory || settings.env?.MEMORY_NAME || defaultMemoryName(userInfo().username)).toLowerCase();
   const attached = await call(url, token, "POST", "/v1/memories", { name: memory, client: "claude-code" });
 
   settings.env = { ...(settings.env || {}), MEMORY_SERVICE_URL: url, MEMORY_SERVICE_TOKEN: token, MEMORY_NAME: attached.name };
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(settings, null, 2) + "\n", { mode: 0o600 });
+  chmodSync(file, 0o600); // mode only applies when the file is created
   ensureIgnored(project);
   console.log(`${attached.created ? "Created" : "Attached to"} memory "${attached.name}" for ${project}.`);
   console.log(`Wrote the service settings to ${file} (it holds the token; keep it out of git).`);
@@ -115,7 +116,14 @@ function ensureIgnored(project) {
   }
 }
 
-main().catch((error) => {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => {
   console.error(`connect: ${error.message}`);
   process.exit(1);
 });
+
+// Login names may hold spaces, capitals or accents; memory names may not.
+export function defaultMemoryName(login) {
+  const ascii = String(login || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return ascii.replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").replace(/-+$/, "").slice(0, 63) || "me";
+}
+

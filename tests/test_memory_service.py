@@ -161,6 +161,10 @@ def test_rest_and_mcp_endpoints_with_token(service):
         assert status == 200 and body["queued"] == 1
         assert call("POST", "/v1/memories/pytest-c/turns", {"turns": []})[0] == 400
         assert call("POST", "/v1/memories/pytest-zz/recall", {"query": "q"})[0] == 404
+        assert (
+            call("POST", "/v1/memories/pytest-c/recall", {"query": "q", "max_tokens": "lots"})[0]
+            == 400
+        )
 
         headers = {"X-Memory-Name": "pytest-c"}
         tools = call(
@@ -179,3 +183,86 @@ def test_rest_and_mcp_endpoints_with_token(service):
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+def test_transient_errors_are_told_apart_from_permanent_ones():
+    from memory_service.core import _is_transient
+
+    class APIError(Exception):
+        def __init__(self, code):
+            self.code = code
+
+    assert _is_transient(ConnectionRefusedError()) and _is_transient(TimeoutError())
+    assert _is_transient(APIError(429)) and _is_transient(APIError(503))
+    assert not _is_transient(APIError(400)) and not _is_transient(ValueError("bad output"))
+    try:
+        try:
+            raise APIError(500)
+        except APIError as cause:
+            raise RuntimeError("wrapped") from cause
+    except RuntimeError as wrapped:
+        assert _is_transient(wrapped)
+
+
+def test_an_outage_does_not_use_up_attempts_and_failed_turns_can_be_requeued(service):
+    import psycopg2
+
+    calls = {"n": 0}
+
+    def flaky(scope, user, assistant, timestamp=None, episode_id=None):
+        calls["n"] += 1
+        if user == "outage":
+            raise psycopg2.OperationalError("server closed the connection")
+        raise ValueError("bad model output")
+
+    service.fake.record_turn = flaky
+    service.enqueue(
+        "pytest-r",
+        [
+            {"id": "o", "user": "outage", "assistant": "a"},
+            {"id": "p", "user": "perm", "assistant": "a"},
+        ],
+        client="cc",
+        session_id="s",
+    )
+
+    def row(episode):
+        return service._query(
+            "SELECT status, attempts, retries, next_attempt_at - now() FROM memory_turns "
+            "WHERE memory='pytest-r' AND episode_id=%s",
+            (episode,),
+        )[0]
+
+    def due():
+        service._query(
+            "UPDATE memory_turns SET next_attempt_at=now() WHERE memory='pytest-r'", fetch=False
+        )
+
+    for _ in range(7):
+        due()
+        while service.retain_one():
+            pass
+    status, attempts, retries, wait = row("cc:o")
+    assert (status, attempts, retries) == ("pending", 0, 7)  # still queued after 7 outages
+    assert 3500 < wait.total_seconds() <= 3600  # backed off to the one-hour cap
+    assert row("cc:p")[:2] == ("failed", 3)  # permanent errors give up after 3 tries
+    assert service.requeue_failed("pytest-r") == 1
+    assert row("cc:p")[:2] == ("pending", 0)
+
+
+def test_recall_failure_does_not_reset_the_worker_system(service):
+    import psycopg2
+
+    built = []
+
+    class System(FakeSystem):
+        def context(self, scope, query, **kw):
+            raise psycopg2.OperationalError("gone")
+
+    service._build = lambda: built.append(System()) or built[-1]
+    worker = service.system("retain")
+    service.attach("pytest-b")
+    with pytest.raises(psycopg2.OperationalError):
+        service.recall("pytest-b", "q")
+    assert service.system("retain") is worker  # only the recall system was dropped
+    assert "recall" not in service._systems

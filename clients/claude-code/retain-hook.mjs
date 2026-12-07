@@ -36,9 +36,13 @@ export async function turnsFromTranscript(path, lastReply = "") {
     if (entry.type === "user" && !entry.isMeta && !entry.isCompactSummary) {
       let content = message.content;
       if (Array.isArray(content)) {
-        const texts = content.filter((b) => b && b.type === "text").map((b) => b.text || "");
-        // A user entry with tool results (or images) is not a prompt the user typed.
-        content = texts.length && texts.length === content.length ? texts.join("\n") : null;
+        const blocks = content.filter(Boolean);
+        // Tool results come back as user entries; they are not a prompt the user typed.
+        if (blocks.some((b) => b.type === "tool_result")) continue;
+        const texts = blocks.filter((b) => b.type === "text" && (b.text || "").trim()).map((b) => b.text);
+        // A prompt with images keeps its text; an image-only prompt still starts a new turn.
+        const images = blocks.filter((b) => b.type === "image").length;
+        content = texts.length ? texts.join("\n") : images ? `[shared ${images > 1 ? `${images} images` : "an image"}]` : null;
       }
       if (typeof content !== "string") continue;
       const text = content.trim();
@@ -59,6 +63,13 @@ export async function turnsFromTranscript(path, lastReply = "") {
   }
   if (current && current.assistant) turns.push(current);
   return turns.map((t) => ({ ...t, user: cap(t.user), assistant: cap(t.assistant) }));
+}
+
+// Service fields start with a letter or digit and use only letters, digits and . _ : @ / -.
+export function projectName(cwd) {
+  const ascii = basename(cwd || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  const name = ascii.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/-+$/, "").slice(0, 100);
+  return name || "project";
 }
 
 function cap(text) {
@@ -110,7 +121,7 @@ async function main() {
     body: JSON.stringify({
       client: "claude-code",
       session_id: sessionId,
-      project: cwd ? basename(cwd).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100) : undefined,
+      project: cwd ? projectName(cwd) : undefined,
       turns: fresh,
     }),
     signal: AbortSignal.timeout(TIMEOUT_MS),

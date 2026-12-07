@@ -20,9 +20,11 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shutil
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -42,7 +44,9 @@ def call(url: str, token: str, method: str, path: str, body: dict | None = None)
         with urllib.request.urlopen(request, timeout=15) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as error:
-        sys.exit(f"{method} {path}: HTTP {error.code} {error.read().decode(errors='replace')[:200]}")
+        sys.exit(
+            f"{method} {path}: HTTP {error.code} {error.read().decode(errors='replace')[:200]}"
+        )
 
 
 def set_env_line(path: Path, key: str, value: str | None) -> None:
@@ -54,13 +58,24 @@ def set_env_line(path: Path, key: str, value: str | None) -> None:
     path.chmod(0o600)
 
 
+def default_memory_name(login: str) -> str:
+    """Login names may hold spaces, capitals or accents; memory names may not."""
+    ascii_name = (
+        unicodedata.normalize("NFKD", login or "").encode("ascii", "ignore").decode().lower()
+    )
+    name = re.sub(r"[^a-z0-9._-]+", "-", ascii_name)
+    return re.sub(r"^[^a-z0-9]+", "", name).rstrip("-")[:63] or "me"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--url")
     parser.add_argument("--token")
     parser.add_argument("--memory")
     parser.add_argument("--hermes-home", default=os.environ.get("HERMES_HOME", "~/.hermes"))
-    parser.add_argument("--off", action="store_true", help="switch Hermes back to its built-in memory")
+    parser.add_argument(
+        "--off", action="store_true", help="switch Hermes back to its built-in memory"
+    )
     args = parser.parse_args()
 
     try:
@@ -81,13 +96,15 @@ def main() -> None:
         backup = config_path.with_name(f"config.yaml.bak-memory-{time.strftime('%Y%m%dT%H%M%S')}")
         shutil.copy2(config_path, backup)
         config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-        print(f"Hermes at {home} uses its built-in memory again (backup: {backup.name}). Restart Hermes.")
+        print(
+            f"Hermes at {home} uses its built-in memory again (backup: {backup.name}). Restart Hermes."
+        )
         return
 
     if not args.url or not args.token:
         sys.exit("Pass --url and --token (from the server's deploy/local/.env)")
     url = args.url.rstrip("/")
-    memory = (args.memory or getpass.getuser()).strip().lower()
+    memory = (args.memory or default_memory_name(getpass.getuser())).strip().lower()
     attached = call(url, args.token, "POST", "/v1/memories", {"name": memory, "client": "hermes"})
 
     target = home / "plugins" / "tiered_memory"
