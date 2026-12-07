@@ -7,16 +7,9 @@ from unittest.mock import Mock
 
 import pytest
 
+from retain.code_facts import is_chit_chat, tool_call_facts
 from retain.entities import normalize_name
-from retain.extraction import (
-    GeminiFactExtractor,
-    _is_chit_chat,
-    _pack_chunks,
-    _relative_date,
-    _resolve_relative_dates,
-    _tool_call_facts,
-    chunk_documents,
-)
+from retain.extraction import GeminiFactExtractor, _pack_chunks, chunk_documents
 from retain.models import (
     Category,
     ClaimType,
@@ -35,6 +28,7 @@ from retain.models import (
 )
 from retain.pipeline import RetainConfig, Retainer, _build_fact, _split_events
 from retain.store import InMemoryRetainStore
+from retain.temporal import relative_date, resolve_relative_dates
 from tests.test_retain_observations import ENTITY, builder, memory_fact
 
 SCOPE_OBS = Scope("observation-test-user", "observation-project", "observation-session")
@@ -112,7 +106,7 @@ def test_tool_events_stay_json_and_still_give_exact_tool_facts():
 
     assert json.loads(tools.text) == events[:2]
     assert reply.text == "psql-001 is running."
-    (fact,) = _tool_call_facts(chunk_documents([document(tools.text)]), 0, True)
+    (fact,) = tool_call_facts(chunk_documents([document(tools.text)]), 0, True)
     assert (
         fact.text == 'The assistant called the get_server_status tool with server_id = "psql-001".'
     )
@@ -245,7 +239,7 @@ def test_uncovered_turns_of_both_people_are_kept_and_chit_chat_is_not():
     ],
 )
 def test_chit_chat_is_only_reactions(text, chit_chat):
-    assert _is_chit_chat(text, {"Caroline", "Melanie"}) is chit_chat
+    assert is_chit_chat(text, {"Caroline", "Melanie"}) is chit_chat
 
 
 def test_named_fallbacks_count_as_code_built():
@@ -279,7 +273,7 @@ def test_named_fallbacks_count_as_code_built():
     ],
 )
 def test_relative_phrases_resolve_from_the_day_they_were_said(phrase, kind, value):
-    found = _relative_date(f"We went there {phrase}, it was fun.", MONDAY)
+    found = relative_date(f"We went there {phrase}, it was fun.", MONDAY)
 
     assert found is not None
     assert found[1:3] == (kind, value)
@@ -288,7 +282,7 @@ def test_relative_phrases_resolve_from_the_day_they_were_said(phrase, kind, valu
 def test_weekend_said_on_a_sunday_is_the_one_before():
     sunday = datetime(2023, 5, 21, tzinfo=timezone.utc)
 
-    assert _relative_date("last weekend", sunday)[2] == datetime(2023, 5, 13).date()
+    assert relative_date("last weekend", sunday)[2] == datetime(2023, 5, 13).date()
 
 
 def resolve(text, evidence, category=Category.EVENT, **fields):
@@ -303,7 +297,7 @@ def resolve(text, evidence, category=Category.EVENT, **fields):
         **fields,
     }
     (chunk,) = chunk_documents([document(evidence)])
-    return _resolve_relative_dates(row, chunk)
+    return resolve_relative_dates(row, chunk)
 
 
 def test_code_date_overrides_a_model_date_a_week_early_and_rewrites_the_text():
@@ -413,7 +407,7 @@ def resolve_in(source, text, evidence, at, category=Category.EVENT, **fields):
         **fields,
     }
     (chunk,) = chunk_documents([document(source, at=at, name="Melanie")])
-    return _resolve_relative_dates(row, chunk)
+    return resolve_relative_dates(row, chunk)
 
 
 def test_a_week_early_date_the_model_wrote_into_the_text_is_replaced():

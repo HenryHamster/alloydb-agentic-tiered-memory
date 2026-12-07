@@ -1,4 +1,4 @@
-"""Recall: find stored memories and return them ranked, dated and token-fitted (proposal phase 2)."""
+"""Recall: find stored memories and return them ranked, dated and token-fitted (phase 2)."""
 
 from recall.config import MemoryType, RecallConfig, RecallDepth
 from recall.models import Memory, RecallResult, TimeWindow

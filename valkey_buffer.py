@@ -13,7 +13,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import redis
 
@@ -22,7 +22,7 @@ from shared.tokens import TokenCounter, estimate_tokens
 
 logger = logging.getLogger(__name__)
 
-IN_MEMORY_VALKEY_FALLBACK: Dict[str, Any] = {}
+IN_MEMORY_VALKEY_FALLBACK: dict[str, Any] = {}
 VALKEY_COMPACTION_TOKENS = 0
 SUMMARY_MODEL = DEFAULT_MODEL
 TRIGGER_LIMIT = 10
@@ -51,8 +51,8 @@ class Turn:
 
     role: str
     content: str
-    round_id: Optional[str] = None
-    at: Optional[datetime] = None
+    round_id: str | None = None
+    at: datetime | None = None
 
     @classmethod
     def from_json(cls, raw: Any) -> "Turn":
@@ -83,17 +83,17 @@ class Turn:
 class SessionWindow:
     session_id: str
     summary: str
-    turns: List[Turn]
+    turns: list[Turn]
     degraded: bool = False
 
     @property
-    def round_ids(self) -> List[str]:
+    def round_ids(self) -> list[str]:
         return list(dict.fromkeys(turn.round_id for turn in self.turns if turn.round_id))
 
     def history(self) -> str:
         return "\n".join(turn.line() for turn in self.turns)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "rolling_summary": self.summary,
@@ -107,11 +107,11 @@ class _ValkeyLists:
     def __init__(self, client: Any):
         self.client = client
 
-    def push(self, key: str, values: List[str]) -> None:
+    def push(self, key: str, values: list[str]) -> None:
         for value in values:
             self.client.rpush(key, value)
 
-    def items(self, key: str) -> List[str]:
+    def items(self, key: str) -> list[str]:
         return [_text(value) for value in self.client.lrange(key, 0, -1)]
 
     def get(self, key: str) -> str:
@@ -127,10 +127,10 @@ class _ValkeyLists:
 
 
 class _FallbackLists:
-    def push(self, key: str, values: List[str]) -> None:
+    def push(self, key: str, values: list[str]) -> None:
         IN_MEMORY_VALKEY_FALLBACK.setdefault(key, []).extend(values)
 
-    def items(self, key: str) -> List[str]:
+    def items(self, key: str) -> list[str]:
         return list(IN_MEMORY_VALKEY_FALLBACK.get(key, []))
 
     def get(self, key: str) -> str:
@@ -170,7 +170,7 @@ class SessionBuffer:
     def __init__(
         self,
         client: Any,
-        generate: Optional[Generate] = None,
+        generate: Generate | None = None,
         trigger_limit: int = TRIGGER_LIMIT,
         window_size: int = WINDOW_SIZE,
         count_tokens: TokenCounter = estimate_tokens,
@@ -192,7 +192,7 @@ class SessionBuffer:
         session_id: str,
         user_msg: str,
         ai_msg: str,
-        at: Optional[datetime] = None,
+        at: datetime | None = None,
         *,
         round_id: str | None = None,
     ) -> str:
@@ -285,7 +285,7 @@ def append_session_turn_with_rolling_summary(
     return buffer.append(session_id, user_msg, ai_msg)
 
 
-def get_session_context_buffer(valkey_client: redis.Redis, session_id: str) -> Dict[str, Any]:
+def get_session_context_buffer(valkey_client: redis.Redis, session_id: str) -> dict[str, Any]:
     """Returns {"rolling_summary", "recent_turns"} in the codelab's original shape."""
     window = SessionBuffer(valkey_client).read(session_id)
     return {

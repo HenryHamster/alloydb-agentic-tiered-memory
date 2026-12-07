@@ -27,7 +27,7 @@ round IDs excluded) and the agent tool `search_memory` (`depth=mid`, 4,096 token
 | `recall/packing.py` | `format_line`, `pack` | Complete |
 | `recall/store.py` | `RecallStore` protocol, `InMemoryRecallStore` over `InMemoryRetainStore` | Complete |
 | `recall/alloydb_store.py` | `AlloyDBRecallStore`: one-statement multi-channel search, graph expansion, episodes, supporting facts | Implemented; not run on a live instance |
-| `recall/reranker.py` | `AlloyDBReranker` (`ai.rank()`), one reused connection | Written, not run on a live instance |
+| `recall/reranker.py` | `AlloyDBReranker` (`ai.rank()`), one reused connection (`shared.pg.PgReader`) | Written, not run on a live instance |
 | `bench/` | LongMemEval harness, benchmark embedders, QA judge, AlloyDB benchmark writer | Runs offline; Vertex and AlloyDB paths not run here |
 | `recall/tools.py` | `search_memory`, `get_episode`, `get_supporting`; ADK `FunctionTool`s | Complete |
 | `turn_context.py` | Sliding window plus Recall under one turn budget | Complete |

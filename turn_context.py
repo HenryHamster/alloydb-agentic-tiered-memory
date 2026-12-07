@@ -8,7 +8,7 @@ than MIN_RECALL_TOKENS, and skips memories drawn from rounds still in the window
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any
 
 from recall import Recaller, RecallResult
 from recall.config import RecallDepth
@@ -26,7 +26,7 @@ TURN_DEPTH = RecallDepth.LOW
 class TurnContext:
     window: SessionWindow
     summary: str
-    recall: Optional[RecallResult]
+    recall: RecallResult | None
     window_tokens: int
     recall_budget: int
 
@@ -41,7 +41,7 @@ class TurnContext:
 [RECENT DIALOGUE]
 {self.window.history() or "No earlier turns in this session."}"""
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "window": self.window.to_dict(),
             "summary": self.summary,
@@ -56,8 +56,8 @@ def build_turn_context(
     recaller: Recaller,
     scope: Scope,
     query: str,
-    prev_session_id: Optional[str] = None,
-    query_time: Optional[datetime] = None,
+    prev_session_id: str | None = None,
+    query_time: datetime | None = None,
     max_tokens: int = TURN_MAX_TOKENS,
     *,
     strict: bool = False,
@@ -81,7 +81,7 @@ def build_turn_context(
     recall_budget = max(MIN_RECALL_TOKENS, max_tokens - window_tokens)
 
     try:
-        result: Optional[RecallResult] = recaller.recall(
+        result: RecallResult | None = recaller.recall(
             scope,
             query,
             query_time=query_time,

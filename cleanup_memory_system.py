@@ -19,20 +19,19 @@ def reset_memory_system():
     # 2. Truncate long-term AlloyDB memory tables
     try:
         conn = get_db_connection()
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute("TRUNCATE TABLE agent_entities CASCADE;")
-                cur.execute("TRUNCATE TABLE episodic_memory_embeddings CASCADE;")
-                cur.execute("TRUNCATE TABLE episodic_memory_collections CASCADE;")
-                cur.execute("TRUNCATE TABLE user_permissions CASCADE;")
-                # Retain tables (sql/004_retain_schema.sql), if applied.
-                cur.execute("SELECT to_regclass('memory_facts') IS NOT NULL;")
-                if cur.fetchone()[0]:
-                    cur.execute(
-                        "TRUNCATE TABLE observations, entity_relations, memory_links, "
-                        "memory_entities, memory_facts, entities, documents CASCADE;"
-                    )
-                print("✔ Truncated AlloyDB long-term memory tables.")
+        with conn, conn.cursor() as cur:
+            cur.execute("TRUNCATE TABLE agent_entities CASCADE;")
+            cur.execute("TRUNCATE TABLE episodic_memory_embeddings CASCADE;")
+            cur.execute("TRUNCATE TABLE episodic_memory_collections CASCADE;")
+            cur.execute("TRUNCATE TABLE user_permissions CASCADE;")
+            # Retain tables (sql/004_retain_schema.sql), if applied.
+            cur.execute("SELECT to_regclass('memory_facts') IS NOT NULL;")
+            if cur.fetchone()[0]:
+                cur.execute(
+                    "TRUNCATE TABLE observations, entity_relations, memory_links, "
+                    "memory_entities, memory_facts, entities, documents CASCADE;"
+                )
+            print("✔ Truncated AlloyDB long-term memory tables.")
         conn.close()
     except Exception as e:
         print(f"✖ AlloyDB cleanup error: {e}")

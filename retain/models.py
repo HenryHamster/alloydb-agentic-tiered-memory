@@ -221,7 +221,7 @@ class RelationMention:
     object: str
 
 
-# Facts Retain builds from message structure rather than the model (retain/extraction.py).
+# Facts Retain builds from message structure rather than the model (retain/code_facts.py).
 CODE_BUILT_PREFIXES = ("The assistant called the ", "A tool returned: ", "The user said: ")
 # Verbatim fallbacks for named speakers: "Melanie said: ...".
 _NAMED_FALLBACK = re.compile(r"[^\W\d][\w .'-]{0,39} said: ")

@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
-from retain.embeddings import Embedder
+from retain.code_facts import json_list
+from retain.embeddings import Embedder, embed_each
 from retain.entities import EntityResolver, mention_key, normalize_name
 from retain.extraction import FactExtractor, chunk_documents
 from retain.linking import Linker, SupersedeClassifier, causal_links
@@ -99,6 +100,7 @@ class Retainer:
         self._rounds_since_maintenance: dict[Scope, int] = {}
         # Names of the people talking, per user; their own entities get no observation.
         self._speaker_names: dict[str, set[str]] = {}
+        # Per session: (last episode, the turn before it, its last turn), for Document.context.
         self._last_turn: dict[tuple, tuple] = {}
 
     def retain_turn(
@@ -129,7 +131,9 @@ class Retainer:
         """
         return self.retain_many([(scope, messages, episode_id)])[0]
 
-    def retain_many(self, episodes) -> list[RetainResult]:
+    def retain_many(
+        self, episodes: Sequence[tuple[Scope, Sequence[Message], str | None]]
+    ) -> list[RetainResult]:
         """Retain several episodes of one user, committed oldest first.
 
         `episodes` holds (scope, messages, episode_id) tuples of one user. Up to
@@ -146,9 +150,7 @@ class Retainer:
             episode_id = episode_id or _episode_id(scope, messages)
             documents = self._documents(scope, messages, episode_id, now)
             document_ids = [document.document_id for document in documents]
-            validate_documents = getattr(self.store, "validate_documents", None)
-            if validate_documents is not None:
-                validate_documents(documents)
+            self.store.validate_documents(documents)
             if self.store.retained_document_ids(document_ids) == set(document_ids):
                 results[index] = RetainResult(episode_id, None)
                 continue
@@ -167,10 +169,10 @@ class Retainer:
                 queued = iter(pending)
                 running = deque()
 
-                def submit():
-                    for item in queued:
+                def submit():  # start the next queued extraction, if any
+                    item = next(queued, None)
+                    if item is not None:
                         running.append((item, pool.submit(self._extract, item[4])))
-                        return
 
                 for _ in range(workers):
                     submit()
@@ -207,11 +209,8 @@ class Retainer:
         }  # key -> (fact, entity rows, relation rows)
         by_key = {fact.key: fact for fact in extracted}
         new_facts = list({fact.fact_id: fact for fact, _, _ in built.values()}.values())
-        if new_facts:
-            vectors = self.embedder([fact.text for fact in new_facts])
-            if len(vectors) != len(new_facts):
-                raise ValueError("Embedder must return one vector per fact")
-            new_facts = [replace(f, embedding=tuple(v)) for f, v in zip(new_facts, vectors)]
+        vectors = embed_each(self.embedder, [fact.text for fact in new_facts])
+        new_facts = [replace(f, embedding=v) for f, v in zip(new_facts, vectors, strict=True)]
 
         # The extractor marks facts that change something said before; only those may
         # supersede, so only those can need the classifier's model call.
@@ -224,6 +223,8 @@ class Retainer:
         entity_rows = [r for f, rows, _ in built.values() if f.fact_id in kept_ids for r in rows]
         relation_rows = [r for f, _, rows in built.values() if f.fact_id in kept_ids for r in rows]
 
+        # Supersession, extractor-stated (causal, round) and similarity/time links; one per
+        # (from, to, relation) below.
         links = [
             MemoryLink(change.new_fact_id, change.old_fact_id, Relation.SUPERSEDES)
             for change in supersessions
@@ -254,18 +255,17 @@ class Retainer:
             for i, d in enumerate(documents)
             if d.speaker in (Speaker.USER, Speaker.ASSISTANT) and d.text.strip()
         ]
-        if not index:
-            return documents
-        vectors = self.embedder([documents[i].text[:MESSAGE_EMBED_CHARS] for i in index])
-        if len(vectors) != len(index):
-            raise ValueError("Embedder must return one vector per message")
+        vectors = embed_each(
+            self.embedder, [documents[i].text[:MESSAGE_EMBED_CHARS] for i in index]
+        )
         out = list(documents)
-        for i, vector in zip(index, vectors):
-            out[i] = replace(out[i], embedding=tuple(vector))
+        for i, vector in zip(index, vectors, strict=True):
+            out[i] = replace(out[i], embedding=vector)
         return out
 
     def _maybe_maintain(self, scope: Scope, now: datetime) -> None:
-        """Proposal step 4 and document retention, run after the round is committed."""
+        """Every `maintenance_every` rounds of a scope: observations, then document retention.
+        Runs after the round is committed, so a failure here never loses the round."""
         every = self.config.maintenance_every
         if every <= 0:
             return
@@ -281,7 +281,7 @@ class Retainer:
             logger.warning("Retain maintenance failed for %s", scope, exc_info=True)
 
     def consolidate(self, reader: Scope) -> list[Observation]:
-        """Periodic observation pass (proposal step 4); a no-op without a builder.
+        """Build or refresh the observations `reader` can see; a no-op without a builder.
 
         The people talking get no observation of their own: theirs would summarize almost every
         fact, lose detail and be rebuilt every session. Their pets, places and events still do.
@@ -440,15 +440,11 @@ def _split_events(message: Message) -> list[Message]:
 
 
 def _event_list(text):
-    try:
-        events = json.loads(text)
-    except ValueError:
-        return None
-    if not isinstance(events, list) or not events:
-        return None
-    if not all(isinstance(event, dict) and isinstance(event.get("role"), str) for event in events):
-        return None
-    return events
+    """`text` as a nonempty list of {"role": ...} events, else None."""
+    events = json_list(text)
+    if events and all(isinstance(e, dict) and isinstance(e.get("role"), str) for e in events):
+        return events
+    return None
 
 
 def _episode_id(scope: Scope, messages: Sequence[Message]) -> str:
@@ -461,14 +457,15 @@ def _build_fact(
 ) -> tuple[MemoryFact, list[FactEntity], list[EntityRelation]]:
     """Stored fact plus its memory_entities and entity_relations rows."""
     claim_type = fact.claim_type
-    # Trust boundary: an assistant can propose a preference, never assert the user's.
+    # Trust boundary: an agent (an unnamed non-user speaker) can propose a preference, never
+    # assert the user's.
     if (
         document.speaker != Speaker.USER
         and document.name is None
         and fact.category == Category.PREFERENCE
+        and claim_type == ClaimType.ASSERTED
     ):
-        if claim_type == ClaimType.ASSERTED:
-            claim_type = ClaimType.PROPOSED
+        claim_type = ClaimType.PROPOSED
     fact_id = stable_id(document.document_id, normalize_name(fact.text), claim_type)
     by_name = {normalize_name(m.name): resolution.entity_ids[mention_key(m)] for m in fact.entities}
     entity_rows = [

@@ -325,7 +325,7 @@ def test_extractor_retries_retryable_gemini_failure(monkeypatch):
         SimpleNamespace(text=json.dumps([fact_row()])),
     ]
     sleep = Mock()
-    monkeypatch.setattr("retain.extraction.time.sleep", sleep)
+    monkeypatch.setattr("shared.llm.time.sleep", sleep)
 
     assert len(GeminiFactExtractor(client).extract(selected)) == 1
     assert client.models.generate_content.call_count == 2
@@ -722,3 +722,12 @@ def test_unblocked_empty_response_still_fails():
 
     with pytest.raises(ValueError, match="no structured fact response"):
         GeminiFactExtractor(client).extract(chunks())
+
+
+def test_prompt_follows_tool_result_facts_set_after_construction():
+    # Callers change extractor settings after __init__; a cached prompt would tell the model
+    # nothing about code-built tool results and they would be extracted twice.
+    extractor = GeminiFactExtractor(gemini_returning("[]"))
+    assert "Tool results are recorded separately" not in extractor._prompt
+    extractor.tool_result_facts = True
+    assert "Tool results are recorded separately" in extractor._prompt
