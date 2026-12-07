@@ -1,0 +1,16 @@
+{
+  "description": "Save each finished conversation turn (user prompt + assistant reply text) to the memory service.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/clients/claude-code/retain-hook.mjs\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
