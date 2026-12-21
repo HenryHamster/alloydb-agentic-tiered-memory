@@ -5,9 +5,15 @@ Model selection, authentication and provider retries belong to that adapter.
 """
 
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from typing import Any
 
 StructuredGenerator = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
+
+
+def format_timestamp(value: datetime | None) -> str | None:
+    """Serialize a model-input timestamp without turning missing dates into text."""
+    return value.isoformat() if value is not None else None
 
 
 def generate_object(

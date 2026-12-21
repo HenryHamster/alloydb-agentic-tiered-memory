@@ -35,9 +35,12 @@ is passed to Retain as the `episode_id`, so Recall can skip rounds still in the 
 | `retain/models.py` | Enums, records, `is_visible`, `resolve_visibility`, `stable_id` | Complete |
 | `retain/pipeline.py` | `Retainer`, decision handling, `build_retainer` (production wiring) | Complete |
 | `retain/store.py` | `RetainStore` protocol, `InMemoryRetainStore` reference | Complete |
-| `retain/extraction.py` | `chunk_documents`; `GeminiFactExtractor` | Implemented |
+| `retain/extraction.py` | `chunk_documents`; `GeminiFactExtractor` (prompt, request packing, row validation) | Implemented |
+| `retain/temporal.py` | Relative date phrases resolved against message time; model timestamps checked | Implemented |
+| `retain/code_facts.py` | Tool call/result facts, verbatim fallbacks for skipped turns, round links | Implemented |
+| `retain/wording.py` | Acknowledgement and filler word lists shared by the two above | Complete |
 | `retain/entities.py` | `normalize_name`; `FuzzyEntityResolver` | Implemented |
-| `retain/embeddings.py` | `Embedder` type; `GeminiEmbedder` | Implemented |
+| `retain/embeddings.py` | `Embedder` type; `GeminiEmbedder`, `embed_each`, `cosine` | Implemented |
 | `retain/linking.py` | `causal_links`; `StoreLinker`, `GeminiSupersedeClassifier` | Implemented |
 | `retain/observations.py` | `GeminiObservationBuilder` | Implemented; runs in periodic maintenance or `Retainer.consolidate` |
 | `retain/alloydb_store.py` | `AlloyDBRetainStore`, shared visibility SQL | Implemented |

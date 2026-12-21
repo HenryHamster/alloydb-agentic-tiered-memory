@@ -15,9 +15,9 @@ from datetime import datetime
 from typing import Protocol
 
 from reflect.consolidation import domain_key, domain_scope, state_of, time_order
-from reflect.generation import StructuredGenerator, generate_object, require_text
+from reflect.generation import StructuredGenerator, format_timestamp, generate_object, require_text
 from reflect.graph import components
-from reflect.models import Cluster, FactState, MacroMemory
+from reflect.models import Cluster, FactState, MacroMemory, visibility_domain
 from retain.models import (
     EntityRole,
     FactEntity,
@@ -25,6 +25,7 @@ from retain.models import (
     MemoryFact,
     MemoryLink,
     Relation,
+    Scope,
     Visibility,
     stable_id,
 )
@@ -72,11 +73,13 @@ def build_clusters(
             fact_id = target
         return fact_id
 
-    links = [
-        MemoryLink(merged(link.from_fact_id), merged(link.to_fact_id), link.relation, link.weight)
-        for link in links
-        if merged(link.from_fact_id) != merged(link.to_fact_id)
-    ]
+    remapped_links = []
+    for link in links:
+        from_fact_id = merged(link.from_fact_id)
+        to_fact_id = merged(link.to_fact_id)
+        if from_fact_id != to_fact_id:
+            remapped_links.append(MemoryLink(from_fact_id, to_fact_id, link.relation, link.weight))
+    links = remapped_links
     fact_entities = [
         FactEntity(merged(row.fact_id), row.entity_id, row.role) for row in fact_entities
     ]
@@ -118,7 +121,7 @@ def build_clusters(
             continue
         members = set(component)
         first = eligible[component[0]]
-        inner = [
+        cluster_links = [
             link for link in links if link.from_fact_id in members and link.to_fact_id in members
         ]
         counts = Counter(
@@ -134,8 +137,8 @@ def build_clusters(
                 visibility=first.visibility,
                 fact_ids=tuple(component),
                 entity_ids=tuple(sorted(primary, key=lambda e: (-counts[e], e))),
-                causal_chains=causal_chains(inner),
-                temporal_span=temporal_span([eligible[i] for i in component], inner),
+                causal_chains=causal_chains(cluster_links),
+                temporal_span=temporal_span([eligible[i] for i in component], cluster_links),
             )
         )
     return clusters
@@ -156,21 +159,17 @@ def causal_chains(links: Sequence[MemoryLink], *, limit: int = 20) -> tuple[tupl
     def walk(path: tuple[str, ...]):
         if len(chains) >= limit:
             return
-        nexts = sorted(effects.get(path[-1], set()) - set(path))
-        if not nexts:
+        next_effects = sorted(effects.get(path[-1], set()) - set(path))
+        if not next_effects:
             if len(path) >= 2:
                 chains.append(path)
             return
-        for effect in nexts:
+        for effect in next_effects:
             walk((*path, effect))
 
     for root in roots:
         walk((root,))
     return tuple(chains[:limit])
-
-
-def _when(fact: MemoryFact) -> datetime:
-    return fact.occurred_at or fact.valid_from
 
 
 def temporal_span(
@@ -187,17 +186,13 @@ def temporal_span(
         for fact_id in (link.from_fact_id, link.to_fact_id)
     }
     chosen = [fact for fact in facts if fact.fact_id in touched] or list(facts)
-    times = [_when(fact) for fact in chosen]
+    times = [fact.occurred_at or fact.valid_from for fact in chosen]
     return (min(times), max(times))
 
 
-def macro_domain(scope, visibility: Visibility) -> tuple:
+def macro_domain(scope: Scope, visibility: Visibility) -> tuple:
     """Same shape as consolidation.domain_key, for a macro or cluster."""
-    if visibility == Visibility.PROJECT:
-        return (scope.user_id, visibility, scope.project_id)
-    if visibility == Visibility.SESSION:
-        return (scope.user_id, visibility, scope.session_id)
-    return (scope.user_id, visibility, None)
+    return visibility_domain(scope, visibility)
 
 
 def _jaccard(left, right) -> float:
@@ -335,25 +330,22 @@ class LLMMacroWriter:
     def write(self, cluster, facts, states=None):
         states = states or {}
 
-        def when(value):
-            return value.isoformat() if value is not None else None
-
         payload = {
             "facts": [
                 {
                     "fact_id": fact.fact_id,
                     "text": fact.text,
                     "evidence": fact.evidence,
-                    "occurred_at": when(fact.occurred_at),
-                    "valid_from": when(fact.valid_from),
-                    "valid_to": when(fact.valid_to),
+                    "occurred_at": format_timestamp(fact.occurred_at),
+                    "valid_from": format_timestamp(fact.valid_from),
+                    "valid_to": format_timestamp(fact.valid_to),
                     "superseded_by": fact.superseded_by,
                     "conflicts_with": list(state_of(states, fact.fact_id).conflicts_with),
                 }
                 for fact in sorted(facts, key=time_order)
             ],
             "causal_chains": [list(chain) for chain in cluster.causal_chains],
-            "temporal_span": [when(t) for t in cluster.temporal_span]
+            "temporal_span": [format_timestamp(t) for t in cluster.temporal_span]
             if cluster.temporal_span
             else None,
             "primary_entity_ids": list(cluster.entity_ids),

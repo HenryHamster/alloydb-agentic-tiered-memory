@@ -11,9 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from memory_service import core
 from memory_service.core import BadRequest, MemoryService, NotFound, field, memory_name, migrate
 
 DSN = os.environ.get("DEV_TEST_DSN")
+ALLOYDB_ONLY = "google_ml_integration"
 
 
 def test_memory_names_are_normalized_and_validated():
@@ -60,7 +62,7 @@ class FakeSystem:
 
 
 @pytest.fixture
-def service():
+def service(monkeypatch):
     if not DSN:
         pytest.skip("Set DEV_TEST_DSN to a scratch Postgres database with pgvector")
     import psycopg2
@@ -68,8 +70,15 @@ def service():
     def connect():
         return psycopg2.connect(DSN)
 
-    migrate(connect)
     conn = connect()
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM pg_available_extensions WHERE name = %s", [ALLOYDB_ONLY])
+        if cur.fetchone() is None:
+            # Plain Postgres (CI): 001 holds only AlloyDB extensions and the codelab tables.
+            files = tuple(f for f in core.MIGRATIONS if f != "001_schema.sql")
+            monkeypatch.setattr(core, "MIGRATIONS", files)
+    conn.commit()
+    migrate(connect)
     with conn.cursor() as cur:
         cur.execute("DELETE FROM memories WHERE name LIKE 'pytest-%'")
     conn.commit()

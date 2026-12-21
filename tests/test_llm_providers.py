@@ -168,7 +168,7 @@ def test_claude_retain_normalizes_known_enums_and_preserves_source_text():
 
 
 def test_claude_enum_normalization_preserves_supersession_ids():
-    from retain.linking import _decision_schema
+    from retain.linking import _DECISION_SCHEMA
 
     client = Mock()
     client.messages.create.return_value = claude_reply(
@@ -176,7 +176,7 @@ def test_claude_enum_normalization_preserves_supersession_ids():
     )
     provider = AnthropicGenerator(client, model="claude-example")
 
-    assert provider.generate_json("classify", _decision_schema()) == [
+    assert provider.generate_json("classify", _DECISION_SCHEMA) == [
         {"id": "N0", "action": "duplicate", "target_ids": ["S1"]}
     ]
 
@@ -683,7 +683,6 @@ def test_memory_system_routes_generation_to_injected_provider():
     system.recaller.store = InMemoryRecallStore(InMemoryRetainStore())
     scope = Scope("reader", session_id="session")
     assert system.answer(scope, "query", record=False).text == "answer"
-
 
     assert len(system.retainer.extractor.extract(chunks())) == 1
     assert system.retainer.classifier._generate("supersession") == []

@@ -1,7 +1,7 @@
 import hashlib
 import logging
 import re
-from typing import Any, Dict, Tuple
+from typing import Any
 
 import redis
 
@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 class AgentMemoryEngine:
-    """Framework-agnostic Enterprise Memory Engine for tool execution permissions & safe compaction."""
+    """Framework-agnostic memory engine: tool execution permissions and safe compaction."""
 
     def __init__(self, valkey_client: redis.Redis, db_conn: Any):
         self.valkey_client = valkey_client
@@ -21,9 +21,10 @@ class AgentMemoryEngine:
         project_id: str,
         session_id: str,
         tool_name: str,
-        tool_args: Dict[str, Any],
-    ) -> Tuple[str, str]:
-        """Evaluates 3-tier execution permissions: Allow-Once (Valkey), Project (AlloyDB), Global (AlloyDB)."""
+        tool_args: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Evaluates 3-tier execution permissions: Allow-Once (Valkey), Project (AlloyDB),
+        Global (AlloyDB)."""
         command_str = str(tool_args.get("CommandLine", "") or tool_args)
 
         # Tier 1: Allow-Once (Single-Use Valkey Check with 300s TTL)
@@ -53,7 +54,8 @@ class AgentMemoryEngine:
         return ("PROMPT_USER", "No matching permission rule found.")
 
     def compact_old_memories(self, user_id: str, retention_days: int = 30) -> None:
-        """Consolidates old episodic facts from episodic_memory_embeddings into a summary with a 50-row cap."""
+        """Consolidates old episodic facts from episodic_memory_embeddings into a summary,
+        50 rows at a time."""
         prompt_prefix = (
             "Summarize the following historical events into a high-density long-term memory paragraph. "
             "Retain key constraints, tool choices, and project rules:\n"
@@ -93,11 +95,10 @@ class AgentMemoryEngine:
         """
 
         try:
-            with self.db_conn:
-                with self.db_conn.cursor() as cur:
-                    cur.execute("SET google_ml_integration.enable_preview_ai_functions = true;")
-                    cur.execute(compaction_sql, (user_id, retention_days, prompt_prefix, user_id))
-                    cur.execute(prune_sql, (user_id, retention_days))
+            with self.db_conn, self.db_conn.cursor() as cur:
+                cur.execute("SET google_ml_integration.enable_preview_ai_functions = true;")
+                cur.execute(compaction_sql, (user_id, retention_days, prompt_prefix, user_id))
+                cur.execute(prune_sql, (user_id, retention_days))
             logger.info("Successfully compacted old memories for user %s", user_id)
         except Exception as e:
             logger.error("Error during memory compaction: %s", e)

@@ -152,7 +152,7 @@ def test_backend_ranking_is_explicit(monkeypatch, ranking):
         def rank_unavailable(*args):
             raise RuntimeError("ai.rank unavailable")
 
-        monkeypatch.setattr(AlloyDBReranker, "_rank", rank_unavailable)
+        monkeypatch.setattr(AlloyDBReranker, "_fetch", rank_unavailable)
         if ranking is None:
             assert isinstance(recaller.reranker, AlloyDBReranker)
             with pytest.raises(RuntimeError, match="ai.rank unavailable"):

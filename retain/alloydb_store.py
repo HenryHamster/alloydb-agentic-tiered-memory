@@ -1,11 +1,16 @@
-"""AlloyDB implementation of RetainStore over sql/004_retain_schema.sql."""
+"""AlloyDB implementation of RetainStore over sql/004_retain_schema.sql.
+
+The public row helpers (FACT_COLUMNS, fact_from_row, insert_fact, load_facts,
+apply_supersessions, validate_links, insert_links, vector_literal) are shared with
+reflect/store.py, which writes the same tables.
+"""
 
 import json
 import math
-from contextlib import contextmanager
+from dataclasses import fields
+from datetime import datetime, timezone
 
-from psycopg2.extras import RealDictCursor
-
+from retain.embeddings import EMBEDDING_DIMENSIONS
 from retain.models import (
     Category,
     ClaimType,
@@ -21,6 +26,7 @@ from retain.models import (
     is_visible,
     resolve_visibility,
 )
+from shared.pg import PgStore
 
 VISIBLE_SQL = """
     f.user_id = %(user_id)s
@@ -30,7 +36,7 @@ VISIBLE_SQL = """
          OR (f.visibility = 'session' AND f.session_id = %(session_id)s))
 """
 
-_FACT_COLUMNS = """
+FACT_COLUMNS = """
     f.fact_id::text, f.user_id, f.project_id, f.session_id, f.visibility, f.fact_type,
     f.category, f.speaker, f.claim_type, f.text, f.evidence,
     f.source_document_id::text, f.source_episode_id, f.recorded_at, f.valid_from,
@@ -40,18 +46,19 @@ _FACT_COLUMNS = """
         AS entity_ids
 """
 
+_DOCUMENT_COLUMNS = (
+    "document_id::text, episode_id, position, user_id, project_id, session_id, speaker, text, "
+    "occurred_at, recorded_at, expires_at"
+)
+_ENTITY_COLUMNS = "entity_id::text, user_id, name, canonical_name, entity_type, aliases"
+_OBSERVATION_COLUMNS = (
+    "observation_id::text, user_id, project_id, session_id, visibility, entity_id::text, "
+    "text, fact_ids, valid_from, valid_to, embedding::text"
+)
 
-class AlloyDBRetainStore:
+
+class AlloyDBRetainStore(PgStore):
     """RetainStore backed by one lazily-created psycopg2 connection."""
-
-    def __init__(self, conn_factory):
-        self.conn_factory = conn_factory
-        self._conn = None
-
-    def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
 
     def retained_document_ids(self, document_ids):
         if not document_ids:
@@ -71,9 +78,8 @@ class AlloyDBRetainStore:
         with self._transaction() as cur:
             for document in documents:
                 cur.execute(
-                    "SELECT document_id::text, episode_id, position, user_id, project_id, "
-                    "session_id, speaker, text, occurred_at, recorded_at, expires_at "
-                    "FROM documents WHERE document_id = %s::uuid FOR KEY SHARE",
+                    f"SELECT {_DOCUMENT_COLUMNS} FROM documents "
+                    "WHERE document_id = %s::uuid FOR KEY SHARE",
                     (document.document_id,),
                 )
                 row = cur.fetchone()
@@ -88,7 +94,7 @@ class AlloyDBRetainStore:
             return []
         with self._transaction() as cur:
             cur.execute(
-                "SELECT entity_id::text, user_id, name, canonical_name, entity_type, aliases "
+                f"SELECT {_ENTITY_COLUMNS} "
                 "FROM entities WHERE user_id = %s AND (canonical_name = ANY(%s) "
                 "OR aliases && %s OR EXISTS (SELECT 1 FROM unnest(%s::text[]) n "
                 "WHERE canonical_name %% n)) ORDER BY canonical_name, entity_id",
@@ -101,14 +107,14 @@ class AlloyDBRetainStore:
     ):
         if limit <= 0:
             return []
-        vector = _vector(embedding)
+        vector = vector_literal(embedding)
         params = _reader_params(reader)
         params.update(vector=vector, min_similarity=min_similarity, limit=limit)
         category_sql = " AND f.category = %(category)s" if category is not None else ""
         if category is not None:
             params["category"] = category.value
         query = f"""
-            SELECT {_FACT_COLUMNS}, 1 - (f.embedding <=> %(vector)s::vector) AS similarity
+            SELECT {FACT_COLUMNS}, 1 - (f.embedding <=> %(vector)s::vector) AS similarity
             FROM memory_facts f LEFT JOIN memory_entities me USING (fact_id)
             WHERE {VISIBLE_SQL} AND f.embedding IS NOT NULL
               AND 1 - (f.embedding <=> %(vector)s::vector) >= %(min_similarity)s
@@ -119,7 +125,7 @@ class AlloyDBRetainStore:
         """
         with self._transaction() as cur:
             cur.execute(query, params)
-            return [(_fact(row), float(row["similarity"])) for row in cur.fetchall()]
+            return [(fact_from_row(row), float(row["similarity"])) for row in cur.fetchall()]
 
     def facts_near_time(self, reader, at, window, *, limit):
         if limit <= 0:
@@ -127,7 +133,7 @@ class AlloyDBRetainStore:
         params = _reader_params(reader, at)
         params.update(at=at, start=at - window, end=at + window, limit=limit)
         query = f"""
-            SELECT {_FACT_COLUMNS}
+            SELECT {FACT_COLUMNS}
             FROM memory_facts f LEFT JOIN memory_entities me USING (fact_id)
             WHERE {VISIBLE_SQL} AND f.occurred_at BETWEEN %(start)s AND %(end)s
             GROUP BY f.fact_id
@@ -136,7 +142,7 @@ class AlloyDBRetainStore:
         """
         with self._transaction() as cur:
             cur.execute(query, params)
-            return [_fact(row) for row in cur.fetchall()]
+            return [fact_from_row(row) for row in cur.fetchall()]
 
     def get_facts(self, fact_ids):
         ids = list(dict.fromkeys(fact_ids))
@@ -144,12 +150,12 @@ class AlloyDBRetainStore:
             return []
         with self._transaction() as cur:
             cur.execute(
-                f"SELECT {_FACT_COLUMNS} FROM memory_facts f "
+                f"SELECT {FACT_COLUMNS} FROM memory_facts f "
                 "LEFT JOIN memory_entities me USING (fact_id) "
                 "WHERE f.fact_id = ANY(%s::uuid[]) GROUP BY f.fact_id ORDER BY f.fact_id",
                 (ids,),
             )
-            return [_fact(row) for row in cur.fetchall()]
+            return [fact_from_row(row) for row in cur.fetchall()]
 
     def facts_with_entities(self, reader, entity_ids, *, limit):
         ids = list(dict.fromkeys(entity_ids))
@@ -158,7 +164,7 @@ class AlloyDBRetainStore:
         params = _reader_params(reader)
         params.update(entity_ids=ids, limit=limit)
         query = f"""
-            SELECT {_FACT_COLUMNS}
+            SELECT {FACT_COLUMNS}
             FROM memory_facts f JOIN memory_entities wanted USING (fact_id)
             LEFT JOIN memory_entities me USING (fact_id)
             WHERE {VISIBLE_SQL} AND wanted.entity_id = ANY(%(entity_ids)s::uuid[])
@@ -168,11 +174,11 @@ class AlloyDBRetainStore:
         """
         with self._transaction() as cur:
             cur.execute(query, params)
-            return [_fact(row) for row in cur.fetchall()]
+            return [fact_from_row(row) for row in cur.fetchall()]
 
     def facts_for_observations(self, reader):
         query = f"""
-            SELECT {_FACT_COLUMNS}
+            SELECT {FACT_COLUMNS}
             FROM memory_facts f JOIN memory_entities me USING (fact_id)
             WHERE {VISIBLE_SQL}
             GROUP BY f.fact_id
@@ -180,13 +186,12 @@ class AlloyDBRetainStore:
         """
         with self._transaction() as cur:
             cur.execute(query, _reader_params(reader))
-            return [_fact(row) for row in cur.fetchall()]
+            return [fact_from_row(row) for row in cur.fetchall()]
 
     def observations_for(self, reader):
         params = _reader_params(reader)
-        query = """
-            SELECT observation_id::text, user_id, project_id, session_id, visibility,
-                   entity_id::text, text, fact_ids, valid_from, valid_to, embedding::text
+        query = f"""
+            SELECT {_OBSERVATION_COLUMNS}
             FROM observations o
             WHERE o.user_id = %(user_id)s
               AND (o.visibility = 'global'
@@ -199,17 +204,7 @@ class AlloyDBRetainStore:
             return [_observation(row) for row in cur.fetchall()]
 
     def write(self, batch):
-        if not batch.documents and not any(
-            (
-                batch.facts,
-                batch.entities,
-                batch.fact_entities,
-                batch.entity_relations,
-                batch.links,
-                batch.supersessions,
-                batch.reinforced_fact_ids,
-            )
-        ):
+        if not any(getattr(batch, field.name) for field in fields(batch)):
             return
         with self._transaction() as cur:
             doc_states = [_insert_document(cur, doc) for doc in batch.documents]
@@ -221,9 +216,9 @@ class AlloyDBRetainStore:
             for entity in batch.entities:
                 _upsert_entity(cur, entity)
             for fact in batch.facts:
-                _insert_fact(cur, fact)
+                insert_fact(cur, fact)
 
-            facts_by_id = _load_facts(cur, _batch_fact_ids(batch))
+            facts_by_id = load_facts(cur, _batch_fact_ids(batch))
             _validate_fact_sources(batch.facts, cur)
             entities_by_id = _load_entities(
                 cur,
@@ -236,10 +231,10 @@ class AlloyDBRetainStore:
             _validate_entity_rows(
                 batch.fact_entities, batch.entity_relations, facts_by_id, entities_by_id
             )
-            _validate_links(batch.links, facts_by_id)
+            validate_links(batch.links, facts_by_id)
             # Reinforce first: a round may repeat a fact and then supersede it.
             _reinforce(batch.reinforced_fact_ids, batch.documents, cur)
-            _apply_supersessions(batch.supersessions, facts_by_id, cur)
+            apply_supersessions(batch.supersessions, facts_by_id, cur)
 
             for row in batch.fact_entities:
                 cur.execute(
@@ -254,20 +249,7 @@ class AlloyDBRetainStore:
                     "VALUES (%s::uuid, %s, %s::uuid, %s::uuid) ON CONFLICT DO NOTHING",
                     (row.subject_entity_id, row.predicate, row.object_entity_id, row.fact_id),
                 )
-            for link in batch.links:
-                cur.execute(
-                    "INSERT INTO memory_links (from_fact_id, to_fact_id, link_type, relation, weight) "
-                    "VALUES (%s::uuid, %s::uuid, %s, %s, %s) "
-                    "ON CONFLICT (from_fact_id, to_fact_id, relation) DO UPDATE "
-                    "SET weight = GREATEST(memory_links.weight, EXCLUDED.weight)",
-                    (
-                        link.from_fact_id,
-                        link.to_fact_id,
-                        link.link_type.value,
-                        link.relation.value,
-                        link.weight,
-                    ),
-                )
+            insert_links(cur, batch.links)
             if batch.documents:
                 cur.execute(
                     "UPDATE documents SET retained_at = NOW() "
@@ -297,29 +279,8 @@ class AlloyDBRetainStore:
             )
             return cur.rowcount
 
-    @contextmanager
-    def _transaction(self):
-        conn = self._connection()
-        try:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                yield cur
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            if getattr(conn, "closed", False):
-                conn.close()
-                self._conn = None
-            raise
-
-    def _connection(self):
-        if self._conn is None or getattr(self._conn, "closed", False):
-            self._conn = self.conn_factory()
-        return self._conn
-
 
 def _reader_params(reader, at=None):
-    from datetime import datetime, timezone
-
     return {
         "user_id": reader.user_id,
         "project_id": reader.project_id,
@@ -328,17 +289,24 @@ def _reader_params(reader, at=None):
     }
 
 
-def _vector(values):
+def vector_literal(values):
+    """A pgvector literal; rejects anything the schema's vector(768) columns cannot hold."""
     vector = tuple(float(value) for value in values)
-    if len(vector) != 768 or any(not math.isfinite(value) for value in vector):
-        raise ValueError("Embeddings must be 768-dimensional finite vectors")
+    if len(vector) != EMBEDDING_DIMENSIONS or any(not math.isfinite(value) for value in vector):
+        raise ValueError(f"Embeddings must be {EMBEDDING_DIMENSIONS}-dimensional finite vectors")
     return "[" + ",".join(repr(value) for value in vector) + "]"
 
 
-def _fact(row):
-    embedding = row["embedding"]
-    if embedding is not None:
-        embedding = tuple(float(value) for value in embedding.strip("[]").split(","))
+def _optional_vector(values):
+    return vector_literal(values) if values is not None else None
+
+
+def _parse_vector(text):
+    """A pgvector value read back as text ("[0.1,0.2,...]"), as a tuple."""
+    return None if text is None else tuple(float(value) for value in text.strip("[]").split(","))
+
+
+def fact_from_row(row):
     details = row["details"]
     if isinstance(details, str):
         details = json.loads(details)
@@ -361,7 +329,7 @@ def _fact(row):
         valid_to=row["valid_to"],
         superseded_by=row["superseded_by"],
         evidence_count=row["evidence_count"],
-        embedding=embedding,
+        embedding=_parse_vector(row["embedding"]),
         entity_ids=tuple(sorted(row["entity_ids"] or ())),
     )
 
@@ -378,9 +346,6 @@ def _entity(row):
 
 
 def _observation(row):
-    embedding = row["embedding"]
-    if embedding is not None:
-        embedding = tuple(float(value) for value in embedding.strip("[]").split(","))
     return Observation(
         observation_id=row["observation_id"],
         scope=Scope(row["user_id"], row["project_id"], row["session_id"]),
@@ -390,7 +355,7 @@ def _observation(row):
         valid_from=row["valid_from"],
         entity_id=row["entity_id"],
         valid_to=row["valid_to"],
-        embedding=embedding,
+        embedding=_parse_vector(row["embedding"]),
     )
 
 
@@ -413,14 +378,13 @@ def _insert_document(cur, document):
             document.occurred_at,
             document.recorded_at,
             document.expires_at,
-            _vector(document.embedding) if document.embedding is not None else None,
+            _optional_vector(document.embedding),
         ),
     )
     if cur.fetchone() is not None:
         return "new"
     cur.execute(
-        "SELECT document_id::text, episode_id, position, user_id, project_id, session_id, "
-        "speaker, text, occurred_at, recorded_at, expires_at, retained_at "
+        f"SELECT {_DOCUMENT_COLUMNS}, retained_at "
         "FROM documents WHERE document_id = %s::uuid FOR UPDATE",
         (document.document_id,),
     )
@@ -449,7 +413,8 @@ def _upsert_entity(cur, entity):
         "INSERT INTO entities (entity_id, user_id, name, canonical_name, entity_type, aliases) "
         "VALUES (%s::uuid, %s, %s, %s, %s, %s) "
         "ON CONFLICT (entity_id) DO UPDATE SET "
-        "aliases = ARRAY(SELECT DISTINCT value FROM unnest(entities.aliases || EXCLUDED.aliases) value), "
+        "aliases = ARRAY(SELECT DISTINCT value "
+        "FROM unnest(entities.aliases || EXCLUDED.aliases) value), "
         "updated_at = NOW() "
         "WHERE entities.user_id = EXCLUDED.user_id "
         "AND entities.entity_type = EXCLUDED.entity_type "
@@ -467,8 +432,7 @@ def _upsert_entity(cur, entity):
         raise ValueError(f"Conflicting entity ID {entity.entity_id}")
 
 
-def _insert_fact(cur, fact):
-    embedding = _vector(fact.embedding) if fact.embedding is not None else None
+def insert_fact(cur, fact):
     cur.execute(
         "INSERT INTO memory_facts "
         "(fact_id, user_id, project_id, session_id, visibility, fact_type, category, speaker, "
@@ -492,7 +456,7 @@ def _insert_fact(cur, fact):
             json.dumps(fact.details),
             fact.source_document_id,
             fact.source_episode_id,
-            embedding,
+            _optional_vector(fact.embedding),
             fact.occurred_at,
             fact.recorded_at,
             fact.valid_from,
@@ -502,7 +466,7 @@ def _insert_fact(cur, fact):
         ),
     )
     if cur.fetchone() is None:
-        existing = _load_facts(cur, {fact.fact_id}).get(fact.fact_id)
+        existing = load_facts(cur, {fact.fact_id}).get(fact.fact_id)
         if existing is None or not _same_fact(existing, fact):
             raise ValueError(f"Conflicting replay for fact {fact.fact_id}")
 
@@ -525,16 +489,16 @@ def _batch_fact_ids(batch):
     }
 
 
-def _load_facts(cur, fact_ids):
+def load_facts(cur, fact_ids):
     if not fact_ids:
         return {}
     cur.execute(
-        f"SELECT {_FACT_COLUMNS} FROM memory_facts f "
+        f"SELECT {FACT_COLUMNS} FROM memory_facts f "
         "LEFT JOIN memory_entities me USING (fact_id) "
         "WHERE f.fact_id = ANY(%s::uuid[]) GROUP BY f.fact_id",
         (list(fact_ids),),
     )
-    return {row["fact_id"]: _fact(row) for row in cur.fetchall()}
+    return {row["fact_id"]: fact_from_row(row) for row in cur.fetchall()}
 
 
 def _validate_fact_sources(facts, cur):
@@ -564,8 +528,7 @@ def _load_entities(cur, entity_ids):
     if not entity_ids:
         return {}
     cur.execute(
-        "SELECT entity_id::text, user_id, name, canonical_name, entity_type, aliases "
-        "FROM entities WHERE entity_id = ANY(%s::uuid[])",
+        f"SELECT {_ENTITY_COLUMNS} FROM entities WHERE entity_id = ANY(%s::uuid[])",
         (list(entity_ids),),
     )
     return {row["entity_id"]: _entity(row) for row in cur.fetchall()}
@@ -589,13 +552,32 @@ def _validate_entity_rows(fact_entities, relations, facts, entities):
             raise ValueError("Entity relation endpoint missing or belongs to another user")
 
 
-def _validate_links(links, facts):
+def validate_links(links, facts):
     for link in links:
         source, target = facts.get(link.from_fact_id), facts.get(link.to_fact_id)
         if source is None or target is None:
             raise ValueError("Link endpoint missing")
         if not _same_visibility_domain(source, target):
             raise ValueError("Link endpoints do not share a visibility domain")
+
+
+def insert_links(cur, links):
+    """Upsert links; a repeated (from, to, relation) keeps the stronger weight."""
+    for link in links:
+        cur.execute(
+            "INSERT INTO memory_links "
+            "(from_fact_id, to_fact_id, link_type, relation, weight) "
+            "VALUES (%s::uuid, %s::uuid, %s, %s, %s) "
+            "ON CONFLICT (from_fact_id, to_fact_id, relation) DO UPDATE "
+            "SET weight = GREATEST(memory_links.weight, EXCLUDED.weight)",
+            (
+                link.from_fact_id,
+                link.to_fact_id,
+                link.link_type.value,
+                link.relation.value,
+                link.weight,
+            ),
+        )
 
 
 def _same_visibility_domain(left, right):
@@ -612,7 +594,7 @@ def _same_visibility_domain(left, right):
     return session_fact.scope.project_id in (None, project_fact.scope.project_id)
 
 
-def _apply_supersessions(changes, facts, cur):
+def apply_supersessions(changes, facts, cur):
     for change in changes:
         old, new = facts.get(change.old_fact_id), facts.get(change.new_fact_id)
         if (
@@ -638,19 +620,19 @@ def _apply_supersessions(changes, facts, cur):
 
 
 def _reinforce(fact_ids, documents, cur):
-    if not fact_ids:
+    ids = sorted(set(fact_ids))
+    if not ids:
         return
     document_scopes = [doc.scope for doc in documents]
     cur.execute(
         "SELECT fact_id::text, user_id, project_id, session_id, visibility, valid_to "
         "FROM memory_facts WHERE fact_id = ANY(%s::uuid[]) FOR UPDATE",
-        (list(set(fact_ids)),),
+        (ids,),
     )
     rows = {row["fact_id"]: row for row in cur.fetchall()}
-    if len(rows) != len(set(fact_ids)):
+    if len(rows) != len(ids):
         raise ValueError("Cannot reinforce missing fact")
-    for fact_id in set(fact_ids):
-        row = rows[fact_id]
+    for row in rows.values():
         origin = Scope(row["user_id"], row["project_id"], row["session_id"])
         visibility = Visibility(row["visibility"])
         if row["valid_to"] is not None or not any(
@@ -660,9 +642,9 @@ def _reinforce(fact_ids, documents, cur):
     cur.execute(
         "UPDATE memory_facts SET evidence_count = evidence_count + 1 "
         "WHERE fact_id = ANY(%s::uuid[]) AND valid_to IS NULL",
-        (list(set(fact_ids)),),
+        (ids,),
     )
-    if cur.rowcount != len(set(fact_ids)):
+    if cur.rowcount != len(ids):
         raise ValueError("Cannot reinforce missing or closed fact")
 
 
@@ -696,15 +678,14 @@ def _validate_observation(observation):
         observation.valid_to is not None and observation.valid_to.utcoffset() is None
     ):
         raise ValueError("Observation timestamps must be timezone-aware")
-    _vector(observation.embedding) if observation.embedding is not None else None
+    _optional_vector(observation.embedding)  # raises on a malformed vector
 
 
 def _validate_observation_references(cur, observation):
-    cur.execute(
-        "SELECT user_id FROM entities WHERE entity_id = %s::uuid",
-        (observation.entity_id,),
-    ) if observation.entity_id else None
     if observation.entity_id:
+        cur.execute(
+            "SELECT user_id FROM entities WHERE entity_id = %s::uuid", (observation.entity_id,)
+        )
         row = cur.fetchone()
         if row is None or row["user_id"] != observation.scope.user_id:
             raise ValueError("Observation entity is missing or belongs to another user")
@@ -723,12 +704,6 @@ def _validate_observation_references(cur, observation):
                 observation.visibility, observation.scope, Visibility(row["visibility"]), origin
             ):
                 raise ValueError("Observation references a fact outside its visibility domain")
-
-
-_OBSERVATION_COLUMNS = (
-    "observation_id::text, user_id, project_id, session_id, visibility, entity_id::text, "
-    "text, fact_ids, valid_from, valid_to, embedding::text"
-)
 
 
 def _observation_version(cur, observation_id):
@@ -772,7 +747,6 @@ def _insert_observation_version(cur, observation):
     current_ids = {row["observation_id"] for row in cur.fetchall()}
     if current_ids - {observation.observation_id}:
         raise ValueError("Observation group already has another current version")
-    embedding = _vector(observation.embedding) if observation.embedding is not None else None
     cur.execute(
         "INSERT INTO observations "
         "(observation_id, user_id, project_id, session_id, visibility, entity_id, text, embedding, "
@@ -787,7 +761,7 @@ def _insert_observation_version(cur, observation):
             observation.visibility.value,
             observation.entity_id,
             observation.text,
-            embedding,
+            _optional_vector(observation.embedding),
             list(observation.fact_ids),
             observation.valid_from,
             observation.valid_to,

@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import redis
 
@@ -14,8 +14,8 @@ logger = logging.getLogger(__name__)
 
 def build_agent_prompt(
     rolling_summary: str,
-    recent_turns: list[Dict[str, Any]],
-    retrieved_entities: Dict[str, Any],
+    recent_turns: list[dict[str, Any]],
+    retrieved_entities: dict[str, Any],
     user_query: str,
 ) -> str:
     """Assembles structured system prompt with long-term memory & short-term context."""
@@ -30,7 +30,7 @@ def build_agent_prompt(
 {entity_context}
 
 [SHORT-TERM ROLLING SUMMARY]
-{rolling_summary if rolling_summary else "No prior summary."}
+{rolling_summary or "No prior summary."}
 
 [RECENT DIALOGUE]
 {history_str}
@@ -47,14 +47,17 @@ def run_agent_turn(
     user_id: str,
     session_id: str,
     user_query: str,
-    prev_session_id: Optional[str] = None,
-    project_id: Optional[str] = None,
+    prev_session_id: str | None = None,
+    project_id: str | None = None,
     trigger_limit: int = 10,
     window_size: int = 4,
     *,
     memory_system=None,
-) -> Tuple[str, str, float]:
-    """Executes a complete 2-tier agent memory turn loop, returning (response_text, system_prompt, latency_seconds)."""
+) -> tuple[str, str, float]:
+    """Executes a complete 2-tier agent memory turn loop.
+
+    Returns (response_text, system_prompt, latency_seconds).
+    """
     if memory_system is not None:
         from retain.models import Scope
 

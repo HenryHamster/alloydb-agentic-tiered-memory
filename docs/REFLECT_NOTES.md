@@ -1,17 +1,30 @@
-# Reflect: design and status
+# Reflect: maintenance and integration
 
-Reflect is the background maintenance path. It runs off the request path (new facts, session
-end or a schedule) and does three things per user in one transaction:
+Reflect maintains one user's stored facts and macro memories. A caller explicitly runs it
+after new facts, at session end, or on a schedule. It reads and computes changes in memory,
+then writes one atomic batch:
 
 1. **Consolidate and resolve.** It merges redundant facts and settles state changes. Conflicts
    it cannot settle are flagged.
 2. **Synthesize** macro memories from clusters of linked facts.
 3. **Re-rank and re-tier** every fact and macro (hot, warm, archived, purged).
 
-Every stage is implemented and covered offline by `tests/test_reflect.py` (in-memory store plus a
-recording fake connection for the AlloyDB store). The AlloyDB store has also been run end to end
-against PostgreSQL 16 with the 004 + 005 schema (pgvector stubbed); it has not yet run on AlloyDB
-itself. Recall does not call it yet (see "Recall integration boundary").
+`tests/test_reflect.py` covers the stages with an in-memory store and recording database
+connections. `tests/test_tiered_integration.py` covers Recall's use of merged facts, macros,
+tiers, and access updates. These tests do not establish live AlloyDB or model quality.
+
+## Enable maintenance
+
+`build_memory_system(..., reflect=True)` enables Reflect in `finish_session(scope)` and
+`maintain(scope)`. The default is `reflect=False`: those methods build Retain observations
+but skip the Reflect pass. The interactive application, developer runner, and MCP server
+use that default. There is no automatic scheduler or new-fact callback.
+
+Recall's integration is separate from this switch. The application always supplies a
+Reflect store to Recall, so Recall uses existing tiers and macros and records accesses
+even when background maintenance is disabled. Direct callers can also construct a
+`Reflector` and invoke `reflect(user_id, trigger)` themselves; the trigger labels the result
+and does not schedule work. See [candidate integration](CANDIDATE.md) and [MCP](MCP.md).
 
 ## Pipeline
 
@@ -29,23 +42,24 @@ Reflector.reflect(user_id, trigger)            trigger: new_facts | session_end 
   write     ReflectStore.write_reflect(ReflectBatch)   one transaction
 Reflector.forget(scope, fact_ids)              explicit delete: purge now, drop dependent macros
 ReflectStore.record_access(...)                called by Recall; archived hit -> promoted back
-Recall retrieval                              existing hybrid search owns search policy
+Recall retrieval                              recall/ owns search, ranking, and packing
 ```
 
-## Files
+## Reading guide
 
-| File | Contents | Status |
-| --- | --- | --- |
-| `sql/005_reflect_schema.sql` | lifecycle columns on `memory_facts`, link relations, `memory_conflict_reviews`, `macro_memories` | Complete |
-| `reflect/models.py` | `Tier`, `Verdict`, `FactState`, `MacroMemory`, `Cluster`, `ReflectBatch` | Complete |
-| `reflect/tiers.py` | `TierConfig`; `rank_score`, `next_tier`, `apply_hot_cap`, `promote_on_hit` | Complete |
-| `reflect/consolidation.py` | `find_candidates`, `resolve`, `consolidate`, `LLMConflictJudge` | Complete |
-| `reflect/macros.py` | `build_clusters`, `causal_chains`, `temporal_span`, `match_existing`, `LLMMacroWriter` | Complete |
-| `reflect/graph.py` | union-find `components` shared by candidates and clusters | Complete |
-| `reflect/generation.py` | `StructuredGenerator`: injected prompt/schema -> parsed JSON callable | Complete |
-| `reflect/pipeline.py` | `Reflector.reflect` / `forget`; `build_reflector` (production wiring) | Complete |
-| `reflect/store.py` | `ReflectStore` protocol, `InMemoryReflectStore`, `AlloyDBReflectStore` | Complete |
-| `retain/models.py` | `Relation.CONSOLIDATED_INTO`, `Relation.CONFLICTS_WITH` | Added |
+Start with the pipeline and its records, then follow the stage you need:
+
+| File | What to read for |
+| --- | --- |
+| `reflect/pipeline.py` | `Reflector.reflect` orders the stages; `forget` explicitly purges facts and dependent macros. |
+| `reflect/models.py` | `FactState` holds lifecycle metadata alongside Retain's `MemoryFact`; `ReflectBatch` groups writes. |
+| `reflect/consolidation.py` | Candidate selection, model judgments, and deterministic conflict resolution. |
+| `reflect/macros.py` | Clustering, matching existing macros, and synthesizing changed narratives. |
+| `reflect/tiers.py` | Scores, tier transitions, the hot cap, and promotion after a Recall hit. |
+| `reflect/store.py` | Persistence contract, in-memory reference store, and AlloyDB transactions. |
+| `reflect/graph.py`, `reflect/generation.py` | Shared graph traversal, timestamp formatting, and model-output validation. |
+| `sql/005_reflect_schema.sql` | Lifecycle columns, conflict reviews, and macro storage. |
+| `tiered_memory.py`, `recall/` | Application wiring and the retrieval side of the maintenance cycle. |
 
 ## Model adapters
 
@@ -54,6 +68,7 @@ judge callable, a `MacroWriter`, and an `Embedder`. The AlloyDB factory wraps a 
 `generate(prompt, response_schema)` function with `LLMConflictJudge` and `LLMMacroWriter`.
 The function returns a parsed JSON object; its adapter owns SDK calls, model selection,
 authentication and retries. Stages still need to validate the output against their schema.
+`shared.llm.GeminiStructuredGenerator` is the adapter used by `build_memory_system`.
 
 ```python
 reflector = build_reflector(
@@ -67,14 +82,17 @@ These adapters can wrap any compatible model or offline fake. Both LLM stages va
 returned JSON before using it: a malformed answer, an unknown verdict or a fact outside its group
 raises, and the pass writes nothing.
 
-## Recall integration boundary
+## Recall integration
 
-Reflect owns background scoring, tier transitions and access metadata. Search execution stays
-in the existing Recall path (`hybrid_retriever.py`); there is no separate Reflect search loop.
-The tier search policy below is a proposed Recall integration, not implemented behavior.
-Currently that retriever queries `agent_entities`, not `memory_facts` or `macro_memories`.
-A follow-up must add those tables to the existing retrieval path, enforce their visibility
-rules, and record accesses. Removing the duplicate wrapper does not provide that integration.
+Reflect owns background scoring and tier transitions. The integrated `recall/` path searches
+`memory_facts` and `macro_memories`, enforces visibility, and hides consolidated originals.
+Macros use the existing `mental_model` channel and expose their supporting facts. The original
+codelab's `hybrid_retriever.py` remains a separate demonstration path.
+
+Recall searches hot, warm, then archived rows. With a reranker it can stop once enough hits
+pass the score floor; without one it searches all tiers. After packing the final context it
+calls `ReflectStore.record_access` synchronously for returned facts and macros. Conflict
+markers and confidence accompany retrieved facts, but both sides need not fit the budget.
 
 ## Per-row fields (`memory_facts`, and the same columns on `macro_memories`)
 
@@ -99,6 +117,9 @@ rules, and record accesses. Removing the duplicate wrapper does not provide that
 | Archived | last fallback | cold warm rows, superseded or merged facts, closed macros | a hit promotes it now; score >= 0.35 -> warm; 365 days dormant -> purged |
 | Purged | never | long dormancy or `forget()` | row deleted; links and entity rows cascade |
 
+The search column describes the tier order; early stopping requires a reranker. The hot cap
+is applied separately to a user's facts and macros during maintenance.
+
 - **Hysteresis:** a row is promoted at 1.0 but demoted only below 0.6. A score between the two
   keeps the current tier, so rows don't bounce between tiers.
 - **Small tables:** `TierConfig(use_warm=False)` keeps only hot and archived. Turn warm on later
@@ -122,7 +143,7 @@ The LLM judge labels each group. The code decides everything else:
 | --- | --- |
 | `redundant` | Writes one merged fact (the LLM provides its text). It sums `access_count` and `evidence_count`, keeps the earliest `valid_from` and copies the entity rows. The originals get `consolidated_into` and are archived, with a `consolidated_into` link. |
 | `state_change` | The newer `valid_from` wins. The old fact gets `valid_to = new.valid_from` and `superseded_by = new`, plus a `supersedes` link. The old fact is kept for history. |
-| `conflict` | Keeps both facts. Sets `conflicts_with` on each, multiplies confidence by 0.5, adds a `conflicts_with` link and queues a row in `memory_conflict_reviews`. Recall returns both, with timestamps. |
+| `conflict` | Keeps both facts. Sets `conflicts_with` on each, multiplies confidence by 0.5, adds a `conflicts_with` link and queues a row in `memory_conflict_reviews`. Recall carries conflict markers on the facts it retrieves. |
 | `distinct` | Nothing is written. |
 
 The judge's output is untrusted. A judgment that names facts outside a candidate group fails
@@ -130,12 +151,11 @@ the whole pass. A `state_change` whose facts share one `valid_from` is downgrade
 `conflict`, because there is no time order to pick a winner from. A pair that is already
 flagged is not judged again.
 
-## MacroMemories
+## Macro memories
 
-The macro layer is the proposed asynchronous synthesis layer. Recall should search
-`macro_memories` alongside facts (HNSW on `macro_embedding`, plus full-text search on title +
-summary). That integration remains to be implemented in the existing retrieval path. A matching
-macro can supply precomputed context; generating a tailored answer may still require an LLM.
+Reflect synthesizes `macro_memories` during maintenance. Recall searches their embeddings
+and title/summary text alongside facts. A matching macro supplies precomputed context;
+generating a tailored answer can still require an LLM.
 
 | Field | Source |
 | --- | --- |
@@ -163,7 +183,7 @@ Rules:
 - **Matching.** A cluster maps to the existing macro it overlaps most, with Jaccard >= 0.5.
 - **Regeneration.** A macro is regenerated only when its evidence set changed. A macro whose
   cluster dissolved is closed (`valid_to`) and archived.
-- **Example.** The DuckDB example, once implemented: S1 "takes 2 hours", S3 "DuckDB replaces
+- **Example.** The tested DuckDB story: S1 "takes 2 hours", S3 "DuckDB replaces
   Pandas", S4 "now under 10 minutes". S4 is `caused_by` S3, and S4 `supersedes` S1. Together
   they produce one macro with causal chain `(S3, S4)` and span S1..S4.
 
@@ -173,54 +193,19 @@ Retain's `observations` are single-entity summaries. Macros are multi-fact narra
 sessions, built from link paths. Both stay for now; observations can later become macros with
 one entity.
 
-## Intended benefits and trade-offs
+## Trade-offs
 
-This comparison is with Hindsight's published design (retain / recall / reflect over world,
-experience, opinion and observation memories). Hindsight's reflect is an agentic reasoning
-loop that runs **at query time**. Nothing here has been benchmarked, so these are design
-arguments, not measured results.
-
-1. **No LLM loop at query time.**
-   - **This design:** synthesis happens in the background. Recall gets precomputed macros
-     through one vector/full-text lookup.
-   - **Hindsight:** high-level questions cost a multi-step LLM call on every ask.
-   - **Effect:** for recurring high-level questions, latency and cost move off the
-     conversation's critical path.
-2. **Smaller active working set.**
-   - **This design:** Hot has a proposed cap. Recall can use tier metadata once its
-     integration is implemented; no search-cost bound has been measured yet.
-   - **Hindsight:** has no access-driven lifecycle. Every retained fact stays equally
-     searchable forever.
-3. **Usage feedback.** `access_count` and `last_accessed_at` feed `rank_score`, so what the
-   agent actually recalls stays hot. Hindsight ranks by retrieval signals per query, not by
-   long-term usage.
-4. **Non-destructive, explicit conflict handling.** Each case writes a different marker:
-   - redundant -> `consolidated_into`
-   - state change -> `superseded_by` / `valid_to`
-   - unresolvable -> `conflicts_with`, lower confidence and a review queue
-
-   No case deletes data. An unresolvable conflict is surfaced with both timestamps; it is
-   never decided silently by a model. The model labels, and code applies a fixed time rule.
-5. **Causal and temporal narratives, not only entity summaries.** Macros follow `caused_by`
-   and temporal paths across sessions ("switched to DuckDB, so the runtime fell from 2 h to
-   10 min"). Entity-centric observations miss this kind of cause-and-effect story.
-6. **One transactional store.**
-   - **This design:** facts, links, entities, tiers and macros live in AlloyDB, are written in
-     one transaction per pass, and are scoped by the same visibility rule as Recall. A macro
-     never mixes project/session/global evidence.
-   - **Hindsight:** this guarantee does not come for free from a separate memory service.
-
-**Trade-offs we accept:**
-
-- Macros are only as fresh as the last pass.
-- A new question that no cluster covers still needs a reasoning step at query time. Keep a
-  runtime reflect as the fallback.
+- Synthesis moves work to maintenance, but macros are only as fresh as the last pass.
+- Access counters influence future tiers. The hot cap limits stored hot rows after a pass;
+  it does not establish a bound on retrieval cost or latency.
+- Conflict resolution retains history. Lifecycle purging and explicit `forget` requests
+  can still delete those facts.
 - The thresholds (0.85 similarity, 1.0 / 0.6 hysteresis, 30 / 365 days) need tuning on real
-  traffic.
+  traffic. Integrated benchmark results do not isolate the effect of Reflect.
 
 ## Implementation notes
 
-Decisions made while filling the stubs, beyond what the specs above say:
+Constraints to preserve when changing the pipeline:
 
 - **`ReflectBatch.user_id`.** The batch names the user the pass ran for. The AlloyDB store takes
   its advisory lock on it and rejects any fact, macro or review of another user.
@@ -253,14 +238,13 @@ Decisions made while filling the stubs, beyond what the specs above say:
 - Should clusters that cross domains produce a macro at the narrowest visibility, instead of
   being split?
 
-## Next
+## Remaining limitations
 
-1. Run `AlloyDBReflectStore` against a live AlloyDB instance (it has run on PostgreSQL 16).
-2. Write a `generate(prompt, response_schema)` adapter (for example Gemini structured output)
-   and call `build_reflector(get_db_connection, embedder=..., generate=...)` from the
-   application composition layer.
-3. Call `.reflect(user_id, trigger)` from `AsyncMemoryWorker` at session end, and add a
-   scheduled job for the daily pass.
-4. Extend the existing Recall retrieval path to search facts/macros by tier and call
-   `record_access`; do not add a separate search loop.
-5. Tune the thresholds on real traffic.
+- Live AlloyDB and model-quality validation are separate from offline tests. See
+  [validation](VALIDATION.md) for the repository's evidence and limits.
+- The write transaction serializes batches for one user, but source reads and model calls
+  happen before that lock. Callers should serialize maintenance for each user.
+- `--reflect-only` currently uses the default `reflect=False` system, so it builds observations
+  without running Reflect. Enable maintenance through the Python API until that CLI bug is fixed.
+- The in-memory reference store does not perform all the AlloyDB store's ownership checks
+  for merged facts and conflict reviews. Store-validation parity is a separate fix.

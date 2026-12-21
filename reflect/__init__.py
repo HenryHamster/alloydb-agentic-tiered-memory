@@ -1,4 +1,4 @@
-"""Reflect: consolidate, resolve and synthesize memories off the request path (phase 3)."""
+"""Reflect: consolidate, resolve and synthesize memories off the request path."""
 
 from reflect.models import ReflectTrigger, Tier
 from reflect.pipeline import ReflectConfig, Reflector, build_reflector

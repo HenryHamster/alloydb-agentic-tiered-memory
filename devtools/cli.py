@@ -415,7 +415,10 @@ def run_remote(cloud, args, source):
             "estimated_vm_plus_db_usd_per_hour": 0.37837142,
             "run_wall_seconds": time.time() - run_started,
             "estimated_run_share_usd": (time.time() - run_started) / 3600 * 0.37837142,
-            "excludes": "Startup/idle time, storage, network and concurrent-run overlap; not a billing total.",
+            "excludes": (
+                "Startup/idle time, storage, network and concurrent-run overlap; "
+                "not a billing total."
+            ),
             "existing_valkey_usd_per_day": 0.7632,
         },
     }
@@ -423,7 +426,8 @@ def run_remote(cloud, args, source):
     calls = report["api_usage"]["calls"]
     hits = report["api_usage"]["cache_hits"]
     print(
-        f"{report['status']['status']}: {len(rows)} answers, {len(calls)} new provider calls, {len(hits)} cache hits."
+        f"{report['status']['status']}: {len(rows)} answers, "
+        f"{len(calls)} new provider calls, {len(hits)} cache hits."
     )
     for row in rows:
         check = (

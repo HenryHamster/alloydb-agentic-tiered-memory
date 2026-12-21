@@ -12,8 +12,7 @@ but has not yet run against a live instance. `bench/` runs LongMemEval against R
 
 The stage overview lives in the `recall/recall.py` module docstring.
 
-Callers: `turn_context.build_turn_context` (every turn, `depth=low`, with the sliding window's
-round IDs excluded) and the agent tool `search_memory` (`depth=mid`, 4,096 tokens).
+Callers: the memory service's `recall` tool (`memory_service/`) and the agent tool `search_memory` (`depth=mid`, 4,096 tokens).
 
 ## Files
 
@@ -27,10 +26,9 @@ round IDs excluded) and the agent tool `search_memory` (`depth=mid`, 4,096 token
 | `recall/packing.py` | `format_line`, `pack` | Complete |
 | `recall/store.py` | `RecallStore` protocol, `InMemoryRecallStore` over `InMemoryRetainStore` | Complete |
 | `recall/alloydb_store.py` | `AlloyDBRecallStore`: one-statement multi-channel search, graph expansion, episodes, supporting facts | Implemented; not run on a live instance |
-| `recall/reranker.py` | `AlloyDBReranker` (`ai.rank()`), one reused connection | Written, not run on a live instance |
+| `recall/reranker.py` | `AlloyDBReranker` (`ai.rank()`), one reused connection (`shared.pg.PgReader`) | Written, not run on a live instance |
 | `bench/` | LongMemEval harness, benchmark embedders, QA judge, AlloyDB benchmark writer | Runs offline; Vertex and AlloyDB paths not run here |
 | `recall/tools.py` | `search_memory`, `get_episode`, `get_supporting`; ADK `FunctionTool`s | Complete |
-| `turn_context.py` | Sliding window plus Recall under one turn budget | Complete |
 | `shared/llm.py`, `shared/tokens.py` | Gemini text generation with 429 retry, token estimate | Complete |
 
 ## Reused from Retain
@@ -112,4 +110,4 @@ For Reflect (skeleton merged; stages on `origin/reflect`):
    supersession and observations) against the `--retain verbatim` baseline, starting on
    `longmemeval_oracle.json` or a `--limit` subset: it makes several Gemini calls per round.
 5. Replace `retrieve_hybrid_entities` in `adk_memory_provider.py` and `agent_orchestrator.py`
-   with `build_turn_context(...)` and register `make_recall_tools(...)` on the agent.
+   with `make_recall_tools(...)` registered on the agent.

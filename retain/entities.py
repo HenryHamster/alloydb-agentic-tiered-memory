@@ -3,6 +3,7 @@
 import logging
 import unicodedata
 from collections.abc import Sequence
+from dataclasses import replace
 from difflib import SequenceMatcher
 from typing import Protocol
 
@@ -34,11 +35,11 @@ class FuzzyEntityResolver:
     """Exact name/alias match first, then fuzzy alias match within the same entity type.
 
     Rules: types must agree (OTHER may match an exact name of any type, and concept/technology
-    match each other's exact names); strip organization legal
-    forms (cleanco) before comparing; accept ratio >= `threshold`; a fuzzy hit adds the surface
-    form to the entity's aliases; unmatched mentions become new entities with
+    match each other's exact names); strip organization legal forms (cleanco) before
+    comparing; accept ratio >= `threshold`; a fuzzy hit adds the surface form to the entity's
+    aliases; unmatched mentions become new entities with
     entity_id = stable_id(user_id, entity_type, canonical_name). Mentions in one batch that
-    resolve to the same entity share it.
+    resolve to the same entity share it. People never match fuzzily ("Jon" is not "John").
     """
 
     def __init__(self, store, *, threshold: float = 0.9):
@@ -111,16 +112,9 @@ class FuzzyEntityResolver:
                 )
                 by_id[entity_id] = selected
                 upserts.setdefault(entity_id, selected)
-            elif normalize_name(mention.name) not in _entity_names(selected, mention.entity_type):
+            elif normalized not in _entity_names(selected, mention.entity_type):
                 aliases = tuple(dict.fromkeys((*selected.aliases, mention.name.strip())))
-                selected = Entity(
-                    entity_id=selected.entity_id,
-                    user_id=selected.user_id,
-                    name=selected.name,
-                    canonical_name=selected.canonical_name,
-                    entity_type=selected.entity_type,
-                    aliases=aliases,
-                )
+                selected = replace(selected, aliases=aliases)
                 by_id[selected.entity_id] = selected
                 upserts[selected.entity_id] = selected
             resolved[key] = selected.entity_id

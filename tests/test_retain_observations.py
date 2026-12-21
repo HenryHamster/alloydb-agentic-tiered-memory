@@ -325,5 +325,5 @@ def test_empty_observation_can_be_declined_without_persisting_a_placeholder():
 
 def test_observations_fail_if_store_cannot_supply_scoped_source_facts():
     stage, _, _ = builder(object())
-    with pytest.raises(RuntimeError, match="store read methods"):
+    with pytest.raises(AttributeError, match="facts_for_observations"):
         stage.consolidate(Scope(USER, PROJECT, SESSION))

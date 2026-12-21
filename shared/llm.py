@@ -205,25 +205,34 @@ def backoff(attempt: int) -> float:
     return min(60, 3 * 2**attempt)
 
 
-def generate_with_retry(
-    generate: Callable[[str], T], prompt: str, attempts: int = INTERACTIVE_ATTEMPTS
-) -> T:
-    """Retry transient errors within the attempt count and the usual total backoff."""
+def call_with_retry(call: Callable[[], T], attempts: int) -> T:
+    """Run `call`, retrying rate-limit and temporary server errors with `backoff`; other
+    errors, and the last attempt's, raise at once.
+
+    `attempts` has no default on purpose: pass INTERACTIVE_ATTEMPTS when a user is waiting,
+    RETRY_ATTEMPTS for background work (see 98a7067)."""
     remaining_wait = sum(backoff(attempt) for attempt in range(attempts - 1))
     for attempt in range(attempts):
         try:
-            return generate(prompt)
-        except Exception as e:
-            if not is_rate_limited(e) or attempt == attempts - 1:
+            return call()
+        except Exception as error:
+            if not is_rate_limited(error) or attempt == attempts - 1:
                 raise
             delay = backoff(attempt)
-            if isinstance(e, ProviderError) and e.retry_after is not None:
-                delay = max(delay, e.retry_after)
+            if isinstance(error, ProviderError) and error.retry_after is not None:
+                delay = max(delay, error.retry_after)
             if delay > remaining_wait:
                 raise
             time.sleep(delay)
             remaining_wait -= delay
     raise AssertionError("unreachable")
+
+
+def generate_with_retry(
+    generate: Callable[[str], T], prompt: str, attempts: int = INTERACTIVE_ATTEMPTS
+) -> T:
+    """`generate(prompt)` under `call_with_retry`; interactive callers keep the short budget."""
+    return call_with_retry(lambda: generate(prompt), attempts)
 
 
 def generate_json_with_retry(

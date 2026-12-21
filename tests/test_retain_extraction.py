@@ -783,3 +783,12 @@ def test_session_facts_are_stored_memory_wide_so_other_sessions_recall_them():
         Scope("user-a", "project-a", "next"),
     )
     assert all(is_visible(f.visibility, origin, other_session) for f in facts)
+
+
+def test_prompt_follows_tool_result_facts_set_after_construction():
+    # Callers change extractor settings after __init__; a cached prompt would tell the model
+    # nothing about code-built tool results and they would be extracted twice.
+    extractor = GeminiFactExtractor(gemini_returning("[]"))
+    assert "Tool results are recorded separately" not in extractor._prompt
+    extractor.tool_result_facts = True
+    assert "Tool results are recorded separately" in extractor._prompt

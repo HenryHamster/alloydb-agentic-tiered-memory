@@ -1,5 +1,5 @@
 import logging
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any
 
 from enterprise_engine import AgentMemoryEngine
 
@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 class ADKPermissionGuardrail:
     """Evaluates tool permissions using Valkey allow-once tokens and AlloyDB rules."""
 
-    def __init__(self, memory_engine: AgentMemoryEngine, exempt_tools: Optional[Set[str]] = None):
+    def __init__(self, memory_engine: AgentMemoryEngine, exempt_tools: set[str] | None = None):
         self.engine = memory_engine
         self.exempt_tools = exempt_tools or {"search_archived_memory"}
 
@@ -19,8 +19,8 @@ class ADKPermissionGuardrail:
         project_id: str,
         session_id: str,
         tool_name: str,
-        tool_args: Dict[str, Any],
-    ) -> Tuple[bool, str]:
+        tool_args: dict[str, Any],
+    ) -> tuple[bool, str]:
         # 1. Allowlist safe internal tools
         if tool_name in self.exempt_tools:
             return True, f"Internal tool '{tool_name}' is pre-approved."
@@ -35,7 +35,7 @@ class ADKPermissionGuardrail:
         )
         if action.upper() == "ALLOW":
             return True, f"Permission ALLOWED: {reason}"
-        elif action.upper() == "BLOCK":
+        if action.upper() == "BLOCK":
             return False, f"Permission BLOCKED: {reason}"
         return False, f"Permission PENDING: {reason} (requires human confirmation)"
 
@@ -43,8 +43,8 @@ class ADKPermissionGuardrail:
         """Creates the callback hook for Agent(before_tool_callback=...)."""
 
         def before_tool_callback(
-            tool: Any, args: Dict[str, Any], tool_context: Any
-        ) -> Optional[Dict[str, Any]]:
+            tool: Any, args: dict[str, Any], tool_context: Any
+        ) -> dict[str, Any] | None:
             tool_name = getattr(tool, "name", str(tool))
             session_id = getattr(getattr(tool_context, "session", None), "id", "default_session")
 

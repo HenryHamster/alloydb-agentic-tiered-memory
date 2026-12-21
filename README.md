@@ -51,8 +51,11 @@ uv run python -m tiered_memory --user alice --project demo --session session-1
 
 Use `build_memory_system` for application wiring, or pass the result as
 `memory_system=` to `run_agent_turn` / `ADKTieredMemoryProvider`. Call
-`finish_session(scope)` at each completed session to build observations and run
-Reflect; `maintain(scope)` is the explicit scheduled-maintenance entry point.
+`finish_session(scope)` at each completed session to build observations. Pass
+`reflect=True` to `build_memory_system` to also run Reflect at session boundaries;
+background Reflect maintenance is off by default. `maintain(scope)` is the explicit
+scheduled-maintenance entry point and respects the same setting. Recall still uses
+Reflect's stored tiers, macros, and access metadata with maintenance disabled.
 `system.tools(scope)` exposes native ADK memory tools. The interactive entry point
 uses ambient recalled context. See [candidate integration and benchmark](docs/CANDIDATE.md).
 
@@ -86,11 +89,12 @@ The two `test_*.py` files are **live integration demonstrations** that call clou
 | --- | --- |
 | `db_clients.py` | IAM-authenticated AlloyDB and Valkey connections |
 | `valkey_buffer.py` | Sliding window of recent turns with summarize-before-trim |
-| `turn_context.py` | Per-turn context: the sliding window plus Recall under one token budget |
 | `async_worker.py` | Background fact extraction and upserts |
 | `retain/` | Retain pipeline: facts, entities, links, observations; see [Retain notes](docs/RETAIN_NOTES.md) |
 | `reflect/` | Reflect: tiers, redundancy/conflicts, macro memories; see [Reflect notes](docs/REFLECT_NOTES.md) |
 | `shared/chunking.py` | Lossless length-bounded text chunking |
+| `shared/llm.py` | Gemini calls with retry and backoff, used by every stage |
+| `shared/pg.py` | AlloyDB connection and transaction handling shared by the stores |
 | `hybrid_retriever.py` | Query decomposition and hybrid retrieval |
 | `recall/` | Recall read path and its agent tools; see [Recall notes](docs/RECALL_NOTES.md) |
 | `bench/` | LongMemEval harness for Recall; see [benchmarks](docs/BENCHMARKS.md) |

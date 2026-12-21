@@ -1,12 +1,12 @@
 """Retain persistence contract and an in-memory reference store for offline use."""
 
-import math
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from threading import RLock
 from typing import Protocol
 
+from retain.embeddings import cosine
 from retain.models import (
     Category,
     Document,
@@ -27,6 +27,10 @@ class RetainStore(Protocol):
 
     def retained_document_ids(self, document_ids: Sequence[str]) -> set[str]:
         """IDs among `document_ids` whose retain already committed (ingestion ledger)."""
+        ...
+
+    def validate_documents(self, documents: Sequence[Document]) -> None:
+        """Raise if a stored document with one of these IDs holds different source data."""
         ...
 
     def find_entities(self, user_id: str, canonical_names: Sequence[str]) -> list[Entity]:
@@ -69,7 +73,18 @@ class RetainStore(Protocol):
         """
         ...
 
-    def write_observations(self, observations: Sequence[Observation]) -> None: ...
+    def facts_for_observations(self, reader: Scope) -> list[MemoryFact]:
+        """Current, visible facts to group into observations (facts without entities may be
+        left out)."""
+        ...
+
+    def observations_for(self, reader: Scope) -> list[Observation]:
+        """Every observation version visible to `reader`, current or closed."""
+        ...
+
+    def write_observations(self, observations: Sequence[Observation]) -> None:
+        """Insert new versions and close old ones, in one transaction."""
+        ...
 
     def purge_expired_documents(self, now: datetime) -> int:
         """Delete documents past expires_at; facts keep their evidence quote."""
@@ -116,7 +131,7 @@ class InMemoryRetainStore:
 
     def similar_facts(self, reader, embedding, *, limit, min_similarity=0.0, category=None):
         scored = [
-            (fact, _cosine(embedding, fact.embedding))
+            (fact, cosine(embedding, fact.embedding))
             for fact in self._readable(reader)
             if fact.embedding and (category is None or fact.category == category)
         ]
@@ -223,8 +238,3 @@ class InMemoryRetainStore:
         with self._lock:
             facts = list(self.facts.values())
         return [fact for fact in facts if fact.is_current and fact.visible_to(reader)]
-
-
-def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
-    norm = math.sqrt(sum(x * x for x in left) * sum(y * y for y in right))
-    return sum(x * y for x, y in zip(left, right, strict=True)) / norm if norm else 0.0

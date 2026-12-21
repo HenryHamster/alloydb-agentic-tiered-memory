@@ -1,5 +1,6 @@
 """Offline checks of Reflect: tiers, consolidation, macros, the Reflector pass and both stores."""
 
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
@@ -20,6 +21,7 @@ from reflect.macros import (
     MacroConfig,
     build_clusters,
     causal_chains,
+    macro_domain,
     match_existing,
     needs_refresh,
     new_or_updated_macro,
@@ -27,6 +29,7 @@ from reflect.macros import (
 )
 from reflect.models import (
     Candidate,
+    Cluster,
     FactState,
     Judgment,
     MacroMemory,
@@ -34,6 +37,7 @@ from reflect.models import (
     Tier,
     Verdict,
 )
+from reflect.pipeline import ReflectConfig
 from reflect.store import AlloyDBReflectStore, InMemoryReflectStore
 from reflect.tiers import apply_hot_cap, next_tier, promote_on_hit, rank_score
 from retain.models import (
@@ -195,6 +199,31 @@ def test_domain_key_and_scope_follow_visibility():
     assert domain_scope(project) == Scope(USER, project_id="proj")
     assert domain_scope(session) == Scope(USER, session_id="sess")
     assert domain_scope(world) == Scope(USER)
+    for item in (project, session, world):
+        assert macro_domain(item.scope, item.visibility) == domain_key(item)
+
+
+@pytest.mark.parametrize(
+    "visibility,other_scope,other_visibility,matches",
+    [
+        (Visibility.GLOBAL, Scope(USER, "elsewhere", "other"), Visibility.GLOBAL, True),
+        (Visibility.GLOBAL, Scope("other-user"), Visibility.GLOBAL, False),
+        (Visibility.PROJECT, Scope(USER, "proj", "other"), Visibility.PROJECT, True),
+        (Visibility.PROJECT, Scope(USER, "elsewhere", "sess"), Visibility.PROJECT, False),
+        (Visibility.SESSION, Scope(USER, "elsewhere", "sess"), Visibility.SESSION, True),
+        (Visibility.SESSION, Scope(USER, "proj", "other"), Visibility.SESSION, False),
+        (Visibility.PROJECT, SCOPE, Visibility.SESSION, False),
+    ],
+)
+def test_macro_matching_preserves_visibility_domains(
+    visibility, other_scope, other_visibility, matches
+):
+    cluster = Cluster(SCOPE, visibility, ("a", "b", "c"))
+    macro = macro_for(cluster, scope=other_scope, visibility=other_visibility)
+    assert match_existing([cluster], [macro]) == [(cluster, macro if matches else None)]
+    if not matches:
+        with pytest.raises(ValueError, match="visibility domain"):
+            new_or_updated_macro(cluster, macro, "Title", "Summary.", now=T0)
 
 
 def test_candidates_need_similarity_subject_category_and_domain():
@@ -420,6 +449,31 @@ def test_causal_chains_are_maximal_and_cut_cycles():
     assert len(causal_chains(links, limit=1)) == 1
 
 
+def test_clusters_remap_merge_chains_without_self_links_and_keep_entity_connections():
+    original, intermediate, merged, effect, related = [
+        fact(name, days=index)
+        for index, name in enumerate(("original", "intermediate", "merged", "effect", "related"))
+    ]
+    states = {
+        original.fact_id: FactState(original.fact_id, consolidated_into=intermediate.fact_id),
+        intermediate.fact_id: FactState(intermediate.fact_id, consolidated_into=merged.fact_id),
+    }
+    links = [
+        MemoryLink(effect.fact_id, original.fact_id, Relation.CAUSED_BY),
+        MemoryLink(original.fact_id, intermediate.fact_id, Relation.CAUSED_BY),
+    ]
+    (cluster,) = build_clusters(
+        by_id(original, intermediate, merged, effect, related),
+        states,
+        links,
+        subject(original, related),
+    )
+    assert cluster.fact_ids == tuple(sorted((merged.fact_id, effect.fact_id, related.fact_id)))
+    assert cluster.causal_chains == ((merged.fact_id, effect.fact_id),)
+    assert cluster.entity_ids == (ENTITY,)
+    assert cluster.temporal_span == (merged.valid_from, related.valid_from)
+
+
 def test_temporal_span_falls_back_to_all_facts():
     a, b = fact("a", days=0), fact("b", days=5)
     assert temporal_span([a, b], []) == (a.valid_from, b.valid_from)
@@ -469,6 +523,73 @@ def test_llm_macro_writer_validates_output():
         LLMMacroWriter(lambda p, s: {"title": "", "summary": "x"}).write(cluster, [s1])
 
 
+def test_model_payloads_preserve_dates_nulls_and_fact_order():
+    offset = timezone(timedelta(hours=-7))
+    old = fact("old", occurred_at=T0.astimezone(offset), valid_to=T0 + timedelta(days=1))
+    new = fact("new", days=1)
+    candidate = Candidate((new.fact_id, old.fact_id), ENTITY)
+    judge_generate = MagicMock(return_value={"judgments": []})
+    LLMConflictJudge(judge_generate)([candidate], by_id(new, old))
+    expected_judge_facts = [
+        {
+            "fact_id": item.fact_id,
+            "text": item.text,
+            "evidence": item.evidence,
+            "speaker": "user",
+            "claim_type": "asserted",
+            "occurred_at": occurred_at,
+            "valid_from": valid_from,
+            "recorded_at": valid_from,
+            "source_episode_id": item.source_episode_id,
+        }
+        for item, occurred_at, valid_from in (
+            (old, "2026-10-19T05:00:00-07:00", "2026-10-19T12:00:00+00:00"),
+            (new, None, "2026-10-20T12:00:00+00:00"),
+        )
+    ]
+    judge_payload = judge_generate.call_args.args[0].split("Groups (JSON):\n", 1)[1]
+    assert judge_payload == json.dumps([{"group": 0, "facts": expected_judge_facts}]) + "\n"
+
+    cluster = Cluster(
+        Scope(USER),
+        Visibility.GLOBAL,
+        candidate.fact_ids,
+        entity_ids=(ENTITY,),
+        causal_chains=((old.fact_id, new.fact_id),),
+        temporal_span=(old.occurred_at, new.valid_from),
+    )
+    macro_generate = MagicMock(return_value={"title": "Title", "summary": "Summary."})
+    LLMMacroWriter(macro_generate).write(
+        cluster, [new, old], {old.fact_id: FactState(old.fact_id, conflicts_with=(new.fact_id,))}
+    )
+    expected_macro_facts = [
+        {
+            "fact_id": item["fact_id"],
+            "text": item["text"],
+            "evidence": item["evidence"],
+            "occurred_at": item["occurred_at"],
+            "valid_from": item["valid_from"],
+            "valid_to": "2026-10-20T12:00:00+00:00" if index == 0 else None,
+            "superseded_by": None,
+            "conflicts_with": [new.fact_id] if index == 0 else [],
+        }
+        for index, item in enumerate(expected_judge_facts)
+    ]
+    macro_payload = macro_generate.call_args.args[0].split("Cluster (JSON):\n", 1)[1]
+    assert (
+        macro_payload
+        == json.dumps(
+            {
+                "facts": expected_macro_facts,
+                "causal_chains": [[old.fact_id, new.fact_id]],
+                "temporal_span": ["2026-10-19T05:00:00-07:00", "2026-10-20T12:00:00+00:00"],
+                "primary_entity_ids": [ENTITY],
+            }
+        )
+        + "\n"
+    )
+
+
 # Reflector with the in-memory stores
 
 
@@ -500,6 +621,45 @@ def seeded_store(*facts, links=(), rows=()):
 
 def redundant_judge(candidates, facts):
     return [Judgment(c.fact_ids, Verdict.REDUNDANT, "User runs DuckDB.") for c in candidates]
+
+
+@pytest.mark.parametrize("use_warm", [True, False])
+@pytest.mark.parametrize("hot_cap", [0, 1, 2])
+def test_fact_and_macro_tiering_keep_caps_history_and_purges(use_warm, hot_cap):
+    active = [fact(f"active-{index}") for index in range(3)]
+    history = fact("history", valid_to=T0)
+    expired = fact("expired", days=-400)
+    store = seeded_store(*active, history, expired)
+    store.states[expired.fact_id] = FactState(expired.fact_id, tier=Tier.ARCHIVED)
+    cluster = Cluster(Scope(USER), Visibility.GLOBAL, tuple(item.fact_id for item in active))
+    macros = [macro_for(cluster, macro_id=stable_id("macro", index)) for index in range(3)]
+    closed_macro = macro_for(cluster, macro_id=stable_id("closed-macro"), valid_to=T0)
+    expired_macro = macro_for(
+        cluster,
+        macro_id=stable_id("expired-macro"),
+        tier=Tier.ARCHIVED,
+        updated_at=T0 - timedelta(days=400),
+    )
+    store.macros = {item.macro_id: item for item in [*macros, closed_macro, expired_macro]}
+    result = Reflector(
+        store=store,
+        embedder=FakeEmbedder(),
+        clock=lambda: T0,
+        config=ReflectConfig(tiers=TierConfig(hot_cap=hot_cap, use_warm=use_warm)),
+    ).reflect(USER)
+
+    overflow = Tier.WARM if use_warm else Tier.ARCHIVED
+    fact_tiers = {state.fact_id: state.tier for state in result.batch.fact_states}
+    macro_tiers = {macro.macro_id: macro.tier for macro in result.batch.macros}
+    for index, fact_id in enumerate(sorted(item.fact_id for item in active)):
+        assert fact_tiers[fact_id] == (Tier.HOT if index < hot_cap else overflow)
+    for index, macro_id in enumerate(sorted(item.macro_id for item in macros)):
+        assert macro_tiers[macro_id] == (Tier.HOT if index < hot_cap else overflow)
+    assert fact_tiers[history.fact_id] == macro_tiers[closed_macro.macro_id] == Tier.ARCHIVED
+    assert result.batch.purged_fact_ids == (expired.fact_id,)
+    assert result.batch.purged_macro_ids == (expired_macro.macro_id,)
+    assert expired.fact_id not in store.retain_store.facts
+    assert expired_macro.macro_id not in store.macros
 
 
 def test_reflect_pass_consolidates_synthesizes_and_is_idempotent():

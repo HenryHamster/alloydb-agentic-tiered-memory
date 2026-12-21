@@ -2,9 +2,11 @@
 
 import json
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Protocol
 
+from retain.embeddings import embed_each
 from retain.models import ClaimType, Observation, Scope, Visibility, stable_id
 from shared.llm import (
     DEFAULT_MODEL,
@@ -63,13 +65,8 @@ class GeminiObservationBuilder:
     def consolidate(
         self, reader: Scope, skip_entity_ids: frozenset[str] = frozenset()
     ) -> list[Observation]:
-        fact_reader = getattr(self.store, "facts_for_observations", None)
-        observation_reader = getattr(self.store, "observations_for", None)
-        if fact_reader is None or observation_reader is None:
-            raise RuntimeError("Observation store read methods are unavailable")
-
         groups = defaultdict(list)
-        for fact in fact_reader(reader):
+        for fact in self.store.facts_for_observations(reader):
             if (
                 fact.is_current
                 and fact.visible_to(reader)
@@ -81,43 +78,35 @@ class GeminiObservationBuilder:
 
         now = datetime.now(timezone.utc)
         history = defaultdict(list)
-        for observation in observation_reader(reader):
+        for observation in self.store.observations_for(reader):
             if observation.entity_id:
                 history[
                     _group_key(observation.scope, observation.visibility, observation.entity_id)
                 ].append(observation)
 
-        def unseen(item):
-            key, group = item
-            current = [o for o in history.get(key, []) if o.valid_to is None]
-            known = set(current[0].fact_ids) if current else set()
-            return len({fact.fact_id for fact in group} - known)
-
-        ordered = sorted(groups.items(), key=lambda row: row[0][2])
-        if self.max_groups is not None:
-            ordered.sort(key=unseen, reverse=True)  # stable: ties keep entity order
-        pending = []
+        created = []  # new versions, embedded below in one call
         closing = {}
-        active_ids = set()
+        active = set()
         summaries = 0
-        for (scope, visibility, entity_id), group in ordered:
-            facts = list({fact.fact_id: fact for fact in group}.values())
+        for group_key, group in self._by_priority(groups, history):
+            scope, visibility, entity_id = group_key
+            facts = sorted(
+                {fact.fact_id: fact for fact in group}.values(), key=lambda fact: fact.fact_id
+            )
             if len(facts) < self.min_facts:
                 continue
             if self.max_groups is not None and summaries >= self.max_groups:
                 # Over budget: keep this group's current observation for the next run.
-                active_ids.add((scope, visibility, entity_id))
+                active.add(group_key)
                 continue
-            facts.sort(key=lambda fact: fact.fact_id)
             fact_ids = tuple(fact.fact_id for fact in facts)
-            group_key = (scope, visibility, entity_id)
             versions = history.get(group_key, [])
             current = [observation for observation in versions if observation.valid_to is None]
             if len(current) > 1:
                 raise ValueError("Observation group has multiple current versions")
             previous = current[0] if current else None
             if previous is not None and previous.fact_ids == fact_ids:
-                active_ids.add(group_key)
+                active.add(group_key)
                 continue
             added = (
                 [] if previous is None else [f for f in facts if f.fact_id not in previous.fact_ids]
@@ -134,65 +123,54 @@ class GeminiObservationBuilder:
                 continue
 
             valid_from = _version_start(facts, previous)
-            observation_id = _next_observation_id(
-                scope, visibility, entity_id, versions, previous, fact_ids
-            )
             if previous is not None:
                 closing[previous.observation_id] = _close_version(previous, valid_from)
-            active_ids.add(group_key)
-            pending.append(
-                (
-                    observation_id,
-                    scope,
-                    visibility,
-                    entity_id,
-                    facts,
-                    fact_ids,
-                    summary,
-                    valid_from,
-                )
-            )
-
-        for group_key, versions in history.items():
-            if group_key in active_ids:
-                continue
-            for observation in versions:
-                if observation.valid_to is None:
-                    closing[observation.observation_id] = _close_version(observation, now)
-
-        vectors = self.embedder([row[-2] for row in pending]) if pending else []
-        if len(vectors) != len(pending):
-            raise ValueError("Embedder must return one vector per observation")
-        written = []
-        for row, vector in zip(pending, vectors, strict=True):
-            (
-                observation_id,
-                scope,
-                visibility,
-                entity_id,
-                facts,
-                fact_ids,
-                summary,
-                valid_from,
-            ) = row
-            written.append(
+            active.add(group_key)
+            created.append(
                 Observation(
-                    observation_id=observation_id,
+                    observation_id=_next_observation_id(
+                        scope, visibility, entity_id, versions, previous, fact_ids
+                    ),
                     scope=scope,
                     visibility=visibility,
                     text=summary,
                     fact_ids=fact_ids,
                     valid_from=valid_from,
                     entity_id=entity_id,
-                    embedding=tuple(vector),
                 )
             )
 
-        written.extend(closing.values())
+        # A group that no longer qualifies (too few facts, or all skipped) closes its summary.
+        for group_key, versions in history.items():
+            if group_key in active:
+                continue
+            for observation in versions:
+                if observation.valid_to is None:
+                    closing[observation.observation_id] = _close_version(observation, now)
 
+        vectors = embed_each(self.embedder, [observation.text for observation in created])
+        written = [
+            replace(observation, embedding=vector)
+            for observation, vector in zip(created, vectors, strict=True)
+        ]
+        written.extend(closing.values())
         if written:
             self.store.write_observations(written)
         return written
+
+    def _by_priority(self, groups, history):
+        """Fact groups in entity order; with a call budget, those with the most new facts first."""
+        ordered = sorted(groups.items(), key=lambda row: row[0][2])
+        if self.max_groups is None:
+            return ordered
+
+        def unseen(item):
+            key, group = item
+            current = [o for o in history.get(key, []) if o.valid_to is None]
+            known = set(current[0].fact_ids) if current else set()
+            return len({fact.fact_id for fact in group} - known)
+
+        return sorted(ordered, key=unseen, reverse=True)  # stable: ties keep entity order
 
     def _summarize(self, facts, previous=None):
         source = [
@@ -225,40 +203,18 @@ class GeminiObservationBuilder:
             "exactly once. Return only the requested JSON object.\n"
             + json.dumps(source, ensure_ascii=False)
         )
-        original_prompt = prompt
+        retry_prompt = prompt
         for attempt in range(2):
             try:
-                row = self._generate(prompt)
-                if not isinstance(row, dict) or set(row) != {"summary", "fact_ids"}:
-                    raise ValueError(f"{self._response_label} returned invalid observation fields")
-                summary, fact_ids = row["summary"], row["fact_ids"]
-                expected_ids = {fact.fact_id for fact in facts}
-                if (
-                    not isinstance(summary, str)
-                    or not isinstance(fact_ids, list)
-                    or any(not isinstance(fact_id, str) for fact_id in fact_ids)
-                ):
-                    raise ValueError(f"{self._response_label} returned invalid observation values")
-                summary = summary.strip()
-                if not summary and not fact_ids:
-                    return None
-                if not summary:
-                    raise ValueError("Observation summary cannot be empty")
-                if len(fact_ids) != len(set(fact_ids)) or set(fact_ids) != expected_ids:
-                    raise ValueError("Observation provenance must match its supporting facts")
-                if any(
-                    summary == fact.text.strip() or summary == fact.evidence.strip()
-                    for fact in facts
-                ):
-                    return None
-                return summary
+                return _parse_summary(self._generate(retry_prompt), facts, self._response_label)
             except ValueError as error:
                 if attempt:
                     raise
-                prompt = (
+                # One corrective retry: the model gets its own validation error.
+                retry_prompt = (
                     "The previous response failed validation: " + str(error) + ". "
-                    "Return a corrected response; do not drop any input IDs for a nonempty summary.\n"
-                    + original_prompt
+                    "Return a corrected response; "
+                    "do not drop any input IDs for a nonempty summary.\n" + prompt
                 )
         raise AssertionError("unreachable")
 
@@ -270,7 +226,7 @@ class GeminiObservationBuilder:
             return generate_json_with_retry(
                 provider,
                 prompt,
-                _summary_schema(),
+                _SUMMARY_SCHEMA,
                 attempts=RETRY_ATTEMPTS,
                 thinking_level=self.thinking_level,
             )
@@ -287,6 +243,29 @@ class GeminiObservationBuilder:
             }
             description = descriptions.get(error.kind, "invalid observation output")
             raise ValueError(f"{self._response_label} returned {description}") from error
+
+
+def _parse_summary(row, facts, label):
+    """The validated summary text, or None when the model declined or only restated a fact."""
+    if not isinstance(row, dict) or set(row) != {"summary", "fact_ids"}:
+        raise ValueError(f"{label} returned invalid observation fields")
+    summary, fact_ids = row["summary"], row["fact_ids"]
+    if (
+        not isinstance(summary, str)
+        or not isinstance(fact_ids, list)
+        or any(not isinstance(fact_id, str) for fact_id in fact_ids)
+    ):
+        raise ValueError(f"{label} returned invalid observation values")
+    summary = summary.strip()
+    if not summary and not fact_ids:
+        return None
+    if not summary:
+        raise ValueError("Observation summary cannot be empty")
+    if len(fact_ids) != len(set(fact_ids)) or set(fact_ids) != {fact.fact_id for fact in facts}:
+        raise ValueError("Observation provenance must match its supporting facts")
+    if any(summary in (fact.text.strip(), fact.evidence.strip()) for fact in facts):
+        return None
+    return summary
 
 
 def _group_key(scope, visibility, entity_id):
@@ -331,26 +310,15 @@ def _version_start(facts, previous):
 
 
 def _close_version(observation, at):
-    return Observation(
-        observation_id=observation.observation_id,
-        scope=observation.scope,
-        visibility=observation.visibility,
-        text=observation.text,
-        fact_ids=observation.fact_ids,
-        valid_from=observation.valid_from,
-        entity_id=observation.entity_id,
-        valid_to=max(at, observation.valid_from),
-        embedding=observation.embedding,
-    )
+    return replace(observation, valid_to=max(at, observation.valid_from))
 
 
-def _summary_schema():
-    return {
-        "type": "object",
-        "properties": {
-            "summary": {"type": "string"},
-            "fact_ids": {"type": "array", "items": {"type": "string"}},
-        },
-        "required": ["summary", "fact_ids"],
-        "additionalProperties": False,
-    }
+_SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "fact_ids": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary", "fact_ids"],
+    "additionalProperties": False,
+}

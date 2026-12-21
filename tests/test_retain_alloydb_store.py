@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from retain.alloydb_store import AlloyDBRetainStore, _fact, _same_fact
+from retain.alloydb_store import AlloyDBRetainStore, _same_fact, fact_from_row
 from retain.models import (
     Category,
     ClaimType,
@@ -386,7 +386,7 @@ def test_narrower_fact_cannot_supersede_global_and_cross_project_links_rollback(
 
 def test_database_fact_mapping_keeps_evidence_provenance_and_scope():
     source = make_fact()
-    mapped = _fact(database_row(source))
+    mapped = fact_from_row(database_row(source))
     assert mapped.evidence == source.evidence
     assert mapped.source_document_id == source.source_document_id
     assert mapped.source_episode_id == source.source_episode_id
