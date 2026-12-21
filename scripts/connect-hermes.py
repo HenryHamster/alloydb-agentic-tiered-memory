@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Connect a Hermes Agent home to the memory service.
 
-    python3 scripts/connect-hermes.py --url http://hamsterwheel:8765 --token <token> \
-        [--memory henry] [--hermes-home ~/.hermes]
+    python3 scripts/connect-hermes.py --url http://<server>:8765 --token <token> \
+        [--memory my-memory] [--hermes-home ~/.hermes]
     python3 scripts/connect-hermes.py --hermes-home ~/.hermes --off
 
 It attaches to the named memory (creating it if nobody used that name before; default: your
@@ -88,7 +88,7 @@ def main() -> None:
     if not config_path.exists():
         sys.exit(f"No Hermes config at {config_path}; pass --hermes-home")
     config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    memory_config = config.setdefault("memory", {})
+    memory_config = config["memory"] = config.get("memory") or {}
 
     if args.off:
         if memory_config.get("provider") == "tiered_memory":

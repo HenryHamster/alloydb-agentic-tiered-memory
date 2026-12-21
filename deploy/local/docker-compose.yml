@@ -9,6 +9,8 @@ services:
     entrypoint: ["/bin/bash", "/omni-entrypoint.sh"]
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/install-server.sh to create .env}
+      OMNI_SHARED_BUFFERS: ${OMNI_SHARED_BUFFERS:-256MB}
+      OMNI_MAX_CONNECTIONS: ${OMNI_MAX_CONNECTIONS:-50}
     volumes:
       - omni-data:/var/lib/postgresql/data
       - ./omni-entrypoint.sh:/omni-entrypoint.sh:ro
@@ -49,6 +51,7 @@ services:
       LLM_MODEL: ${LLM_MODEL:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       MEMORY_MAINTENANCE_MODEL: ${MEMORY_MAINTENANCE_MODEL:-}
       MEMORY_RANKING: ${MEMORY_RANKING:-ai.rank}
       MEMORY_SERVICE_TOKEN: ${MEMORY_SERVICE_TOKEN:-}

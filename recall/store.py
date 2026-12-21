@@ -60,7 +60,8 @@ class RecallStore(Protocol):
         ...
 
     def get_episode(self, scope: Scope, episode_id: str) -> dict[str, Any] | None:
-        """The original conversation round, or None if unknown, expired or not readable."""
+        """The original conversation round, or None if unknown, expired or not readable.
+        `episode_id` may also be the id of a fact or message from that round."""
         ...
 
     def get_supporting(self, scope: Scope, observation_id: str) -> list[Memory]:
@@ -179,7 +180,16 @@ class InMemoryRecallStore:
         return ([readable[fact_id] for fact_id in linked] + shared)[:limit]
 
     def get_episode(self, scope, episode_id):
-        documents = self._episodes(scope).get(episode_id)
+        episodes = self._episodes(scope)
+        if episode_id not in episodes:
+            fact = self.retain_store.facts.get(episode_id)
+            if fact is not None and fact.visible_to(scope):
+                episode_id = fact.source_episode_id
+            for source, documents in episodes.items():
+                if any(document.document_id == episode_id for document in documents):
+                    episode_id = source
+                    break
+        documents = episodes.get(episode_id)
         if not documents:
             return None
         return {

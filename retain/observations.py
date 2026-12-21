@@ -1,6 +1,7 @@
 """Consolidate scoped fact groups into observations."""
 
 import json
+import logging
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -12,11 +13,14 @@ from shared.llm import (
     DEFAULT_MODEL,
     RETRY_ATTEMPTS,
     GeminiGenerator,
+    IncompleteResponse,
     InvalidResponse,
     LLMProvider,
     RefusedResponse,
     generate_json_with_retry,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ObservationBuilder(Protocol):
@@ -61,6 +65,9 @@ class GeminiObservationBuilder:
         # Model calls per consolidate run. Groups with the most new facts go first; the rest
         # keep their current observation and wait for the next run. None is unbounded.
         self.max_groups = max_groups
+        # With a budget: groups whose summary the model declined or got wrong twice, and the
+        # facts it saw. They wait for new facts instead of using up every run's budget.
+        self._unsummarized = {}
 
     def consolidate(
         self, reader: Scope, skip_entity_ids: frozenset[str] = frozenset()
@@ -95,11 +102,14 @@ class GeminiObservationBuilder:
             )
             if len(facts) < self.min_facts:
                 continue
+            fact_ids = tuple(fact.fact_id for fact in facts)
+            if self._unsummarized.get(group_key) == fact_ids:
+                active.add(group_key)
+                continue
             if self.max_groups is not None and summaries >= self.max_groups:
                 # Over budget: keep this group's current observation for the next run.
                 active.add(group_key)
                 continue
-            fact_ids = tuple(fact.fact_id for fact in facts)
             versions = history.get(group_key, [])
             current = [observation for observation in versions if observation.valid_to is None]
             if len(current) > 1:
@@ -112,12 +122,23 @@ class GeminiObservationBuilder:
                 [] if previous is None else [f for f in facts if f.fact_id not in previous.fact_ids]
             )
             summaries += 1
-            if added and set(previous.fact_ids) <= set(fact_ids):
-                # Only new facts: update the previous summary instead of re-reading every fact.
-                summary = self._summarize(added, previous=previous.text)
-            else:
-                summary = self._summarize(facts)
+            try:
+                if added and set(previous.fact_ids) <= set(fact_ids):
+                    # Only new facts: update the previous summary instead of re-reading all.
+                    summary = self._summarize(added, previous=previous.text)
+                else:
+                    summary = self._summarize(facts)
+            except (ValueError, RefusedResponse, IncompleteResponse) as error:
+                if self.max_groups is None:
+                    raise
+                # One bad summary must not discard the others in this run.
+                logger.warning("Skipping the observation for %s: %s", entity_id, error)
+                self._unsummarized[group_key] = fact_ids
+                active.add(group_key)
+                continue
             if summary is None:
+                if self.max_groups is not None:
+                    self._unsummarized[group_key] = fact_ids
                 if previous is not None:
                     closing[previous.observation_id] = _close_version(previous, now)
                 continue

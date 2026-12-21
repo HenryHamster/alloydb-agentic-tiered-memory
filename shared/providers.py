@@ -326,10 +326,15 @@ class OpenAIGenerator:
         return response_text(response.output_text)
 
 
+# Without a timeout, one silently dropped connection would hang the memory service's only
+# retain worker until a restart.
+GENERATION_TIMEOUT_SECONDS = 600
+
+
 def provider_from_env(project, *, env=None, use_legacy_gemini_model=False):
     """Build the selected generation adapter and return its caller-owned SDK client."""
     env = os.environ if env is None else env
-    name = env.get("LLM_PROVIDER", "gemini").strip().lower()
+    name = env.get("LLM_PROVIDER", "").strip().lower() or "gemini"
     if name not in ("gemini", "anthropic", "openai"):
         raise ValueError("LLM_PROVIDER must be gemini, anthropic, or openai")
     model = env.get("LLM_MODEL", "").strip()
@@ -343,7 +348,10 @@ def provider_from_env(project, *, env=None, use_legacy_gemini_model=False):
         from google import genai
 
         client = genai.Client(
-            vertexai=True, project=project, location=env.get("GENAI_LOCATION", "global")
+            vertexai=True,
+            project=project,
+            location=env.get("GENAI_LOCATION", "global"),
+            http_options={"timeout": GENERATION_TIMEOUT_SECONDS * 1000},  # milliseconds
         )
         return GeminiGenerator(client, model=model), client
 
@@ -356,9 +364,16 @@ def provider_from_env(project, *, env=None, use_legacy_gemini_model=False):
     except ImportError:
         raise RuntimeError(f"Install the {name} extra to use LLM_PROVIDER={name}") from None
     if name == "anthropic":
-        client = sdk.Anthropic(api_key=key, max_retries=0, timeout=600.0)
+        client = sdk.Anthropic(api_key=key, max_retries=0, timeout=GENERATION_TIMEOUT_SECONDS)
         return AnthropicGenerator(
             client, model=model, connection_error=sdk.APIConnectionError
         ), client
-    client = sdk.OpenAI(api_key=key, max_retries=0, timeout=600.0)
+    client = sdk.OpenAI(
+        api_key=key,
+        # Explicit, because the SDK would take an empty OPENAI_BASE_URL (docker compose passes
+        # unset variables as "") literally. The endpoint must support the Responses API.
+        base_url=env.get("OPENAI_BASE_URL", "").strip() or "https://api.openai.com/v1",
+        max_retries=0,
+        timeout=GENERATION_TIMEOUT_SECONDS,
+    )
     return OpenAIGenerator(client, model=model, connection_error=sdk.APIConnectionError), client

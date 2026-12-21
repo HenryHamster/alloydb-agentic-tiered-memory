@@ -222,6 +222,12 @@ class AlloyDBRecallStore(PgReader):
         params = self._params(scope, datetime.now(timezone.utc), False)
         params["episode_id"] = episode_id
         rows = self._fetch(_EPISODE_GET_SQL, params)
+        if not rows and _is_uuid(episode_id):
+            # Recall lines show fact and message ids; follow them to their round.
+            params |= {"include_invalid": True, "id": episode_id}
+            for (source,) in self._fetch(_EPISODE_OF_SQL, params):
+                episode_id = params["episode_id"] = source
+                rows = self._fetch(_EPISODE_GET_SQL, params)
         if not rows:
             return None
         return {
@@ -502,6 +508,14 @@ _EPISODE_GET_SQL = f"""
 SELECT d.speaker, d.text, d.occurred_at FROM documents d
 WHERE d.episode_id = %(episode_id)s AND {EPISODE_SQL}
 ORDER BY d.position
+"""
+
+_EPISODE_OF_SQL = f"""
+SELECT f.source_episode_id FROM memory_facts f
+WHERE f.fact_id = %(id)s::uuid AND {CANDIDATE_SQL}
+UNION ALL
+SELECT d.episode_id FROM documents d WHERE d.document_id = %(id)s::uuid AND {EPISODE_SQL}
+LIMIT 1
 """
 
 _SUPPORTING_SQL = f"""

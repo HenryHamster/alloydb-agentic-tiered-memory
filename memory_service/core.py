@@ -74,6 +74,12 @@ def field(value: Any, what: str, *, default: str | None = None) -> str | None:
     return value
 
 
+def clean_text(text: str) -> str:
+    """`text` without what Postgres cannot store: NUL characters, and half surrogate pairs (an
+    emoji cut in two by a client's length cap)."""
+    return text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
 def migrate(connect: Callable[[], Any]) -> list[str]:
     """Apply the schema files this service needs once each; returns the ones applied now."""
     conn = connect()
@@ -275,8 +281,8 @@ class MemoryService:
                     client,
                     project,
                     session_id,
-                    user[:MAX_TURN_CHARS],
-                    assistant[:MAX_TURN_CHARS],
+                    clean_text(user)[:MAX_TURN_CHARS],
+                    clean_text(assistant)[:MAX_TURN_CHARS],
                     _timestamp(turn.get("at")),
                 )
             )
@@ -464,7 +470,8 @@ class MemoryService:
         from recall.query import agent_plan
 
         name = memory_name(name)
-        if not isinstance(query, str) or not query.strip():
+        query = clean_text(query).strip() if isinstance(query, str) else ""
+        if not query:
             raise BadRequest("query is required")
         if not self._exists(name):
             raise NotFound(f"No memory named {name!r}; attach to it first")
@@ -473,7 +480,7 @@ class MemoryService:
         )
         now = datetime.now(timezone.utc)
         plan, warnings = agent_plan(
-            query.strip(),
+            query,
             now,
             queries=_strings(queries, "queries"),
             time_range=time_range or None,
@@ -487,7 +494,7 @@ class MemoryService:
         with self._recall_lock:
             try:
                 context = self.system("recall").context(
-                    scope, query.strip(), query_time=now, max_tokens=max_tokens, plan=plan
+                    scope, query, query_time=now, max_tokens=max_tokens, plan=plan
                 )
             except Exception as error:
                 if _is_connection_error(error):
@@ -503,7 +510,7 @@ class MemoryService:
             "warnings": warnings,
         }
 
-    def tool(self, name: str, tool: str, *args, project=None):
+    def tool(self, name: str, tool: str, item_id: str, *, project=None):
         """get_episode / get_supporting, bound to the memory's scope."""
         from recall import make_recall_tool_functions
 
@@ -511,7 +518,7 @@ class MemoryService:
         with self._recall_lock:
             recaller = self.system("recall").recaller
             return make_recall_tool_functions(recaller, self.scope(name, project, "recall"))[tool](
-                *args
+                clean_text(item_id)
             )
 
     def status(self) -> dict[str, Any]:
@@ -526,7 +533,7 @@ def _strings(values, what) -> list[str] | None:
         values = [values]
     if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
         raise BadRequest(f"{what} must be a list of strings")
-    return [v.strip() for v in values if v.strip()][:8]
+    return [v for v in (clean_text(v).strip() for v in values) if v][:8]
 
 
 def _timestamp(value) -> datetime:
@@ -553,9 +560,12 @@ def _is_transient(error: BaseException) -> bool:
         seen.add(id(error))
         if _is_connection_error(error) or isinstance(error, (ConnectionError, TimeoutError)):
             return True
-        code = getattr(error, "code", None) or getattr(error, "status_code", None)
-        if isinstance(code, int) and (code in (408, 429) or code >= 500):
+        if getattr(error, "retryable", False) is True:  # shared.llm.ProviderError
             return True
+        # Some SDK errors carry a string `code` next to the numeric `status_code`.
+        for code in (getattr(error, "code", None), getattr(error, "status_code", None)):
+            if isinstance(code, int) and (code in (408, 429) or code >= 500):
+                return True
         if any(part in type(error).__name__ for part in TRANSIENT_NAMES):
             return True
         error = error.__cause__ or error.__context__

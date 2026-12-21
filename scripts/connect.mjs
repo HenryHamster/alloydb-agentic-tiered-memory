@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Connect a Claude Code project to the memory service (Linux, macOS, Windows; needs Node 18+).
 //
-//   node scripts/connect.mjs --url http://hamsterwheel:8765 --token <token> [--memory henry] [--project DIR]
+//   node scripts/connect.mjs --url http://<server>:8765 --token <token> [--memory my-memory] [--project DIR]
 //   node scripts/connect.mjs --url ... --token ... --list          list the memories on the service
 //   node scripts/connect.mjs --project DIR --off                   disconnect the project
 //
@@ -11,7 +11,7 @@
 // only (`claude plugin ... --scope local`).
 // Two clients that name the same memory share it.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,7 +60,7 @@ async function main() {
   if (args.off) {
     for (const key of ENV_KEYS) delete settings.env?.[key];
     if (settings.enabledPlugins) delete settings.enabledPlugins[PLUGIN];
-    writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
+    if (existsSync(file)) writeFileSync(file, JSON.stringify(settings, null, 2) + "\n");
     console.log(`Memory disconnected from ${project}. Saved memories stay on the service.`);
     return;
   }
@@ -107,16 +107,18 @@ async function main() {
 }
 
 function ensureIgnored(project) {
-  // Claude Code's own .gitignore handling covers settings.local.json in most repos; make sure.
+  // The file holds the token. `git check-ignore` exits 0 when it is already ignored, 1 when it
+  // is not, and otherwise there is no repository (or no git) here.
+  const check = spawnSync("git", ["check-ignore", "-q", ".claude/settings.local.json"], { cwd: project });
+  if (check.status !== 1) return;
   const gitignore = join(project, ".gitignore");
-  if (!existsSync(join(project, ".git"))) return;
   const text = existsSync(gitignore) ? readFileSync(gitignore, "utf8") : "";
   if (!/^\.claude\/settings\.local\.json$/m.test(text)) {
     writeFileSync(gitignore, `${text}${text && !text.endsWith("\n") ? "\n" : ""}.claude/settings.local.json\n`);
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) main().catch((error) => {
   console.error(`connect: ${error.message}`);
   process.exit(1);
 });

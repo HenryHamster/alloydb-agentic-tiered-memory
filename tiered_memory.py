@@ -380,7 +380,13 @@ def maintenance_provider_from_env(project, provider, generation_client, env=None
         )
     if not model:
         return None, "low"
-    return type(provider)(generation_client, model=model), "low"
+    return type(provider)(
+        generation_client, model=model, connection_error=provider.connection_error
+    ), "low"
+
+
+# Recall embeds the query while holding the recall lock, so a dead connection must fail fast.
+EMBEDDING_TIMEOUT_SECONDS = 60
 
 
 def build_memory_system_from_env(*, use_legacy_gemini_model=False, service=False):
@@ -399,7 +405,10 @@ def build_memory_system_from_env(*, use_legacy_gemini_model=False, service=False
         )
         startup.callback(generation.close)
         embedding = genai.Client(
-            vertexai=True, project=project, location=os.getenv("REGION", "us-east1")
+            vertexai=True,
+            project=project,
+            location=os.getenv("REGION", "us-east1"),
+            http_options={"timeout": EMBEDDING_TIMEOUT_SECONDS * 1000},  # milliseconds
         )
         startup.callback(embedding.close)
         settings = {}

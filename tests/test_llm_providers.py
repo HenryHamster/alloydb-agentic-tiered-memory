@@ -592,7 +592,9 @@ def test_gemini_default_and_mcp_legacy_precedence(monkeypatch):
         "project", env={**env, "LLM_MODEL": "explicit"}, use_legacy_gemini_model=True
     )
     assert explicit.model == "explicit"
-    factory.assert_called_with(vertexai=True, project="project", location="global")
+    factory.assert_called_with(
+        vertexai=True, project="project", location="global", http_options={"timeout": 600_000}
+    )
 
 
 @pytest.mark.parametrize(
@@ -620,7 +622,8 @@ def test_provider_factory_constructs_only_the_selected_client(
     load.assert_called_once_with(name)
     create = getattr(sdk, client_class)
     assert client is create.return_value
-    create.assert_called_once_with(api_key="dummy", max_retries=0, timeout=600.0)
+    endpoint = {"base_url": "https://api.openai.com/v1"} if name == "openai" else {}
+    create.assert_called_once_with(api_key="dummy", max_retries=0, timeout=600, **endpoint)
     assert isinstance(provider, generator_class)
     assert provider.model == "chosen-model"
     google.assert_not_called()
@@ -654,7 +657,9 @@ def test_mcp_wires_selected_generation_with_the_existing_google_retrieval(monkey
         assert embedder.client is google.return_value
         assert embedder.model == "text-embedding-005"
     assert system.recaller.reranker.model_id == "semantic-ranker-default-003"
-    google.assert_called_once_with(vertexai=True, project="gcp-project", location="us-east1")
+    google.assert_called_once_with(
+        vertexai=True, project="gcp-project", location="us-east1", http_options={"timeout": 60_000}
+    )
     service.close()
     client.close.assert_called_once()
     google.return_value.close.assert_called_once()
@@ -858,3 +863,20 @@ def test_gemini_observation_correction_keeps_the_legacy_prompt(response, reason)
         f"The previous response failed validation: Gemini returned {reason}. "
         "Return a corrected response; do not drop any input IDs for a nonempty summary.\n" + first
     )
+
+
+def test_maintenance_model_keeps_the_provider_connection_error():
+    from tiered_memory import maintenance_provider_from_env
+
+    class Dropped(Exception):
+        pass
+
+    client = Mock()
+    client.responses.create.side_effect = Dropped()
+    main = OpenAIGenerator(client, model="big", connection_error=Dropped)
+    cheap, _ = maintenance_provider_from_env(
+        "project", main, client, env={"MEMORY_MAINTENANCE_MODEL": "small"}
+    )
+    with pytest.raises(ProviderError) as raised:
+        cheap.generate_text("prompt")
+    assert cheap.model == "small" and raised.value.retryable

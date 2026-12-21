@@ -6,8 +6,8 @@ does it) and set in config.yaml:
     memory:
       provider: tiered_memory
       tiered_memory:
-        url: http://hamsterwheel:8765
-        memory: henry            # the memory to attach to; created on first use
+        url: http://<server>:8765
+        memory: my-memory        # the memory to attach to; created on first use
 
 and MEMORY_SERVICE_TOKEN in $HERMES_HOME/.env. MEMORY_SERVICE_URL and MEMORY_NAME in the
 environment override the config.
@@ -59,7 +59,7 @@ _PENDING_LOCK = threading.Lock()
 
 
 class PermanentError(RuntimeError):
-    """The service rejected the request (4xx other than 408/429): resending will not help."""
+    """The service rejected the content of the request: resending it will not help."""
 
 
 RECALL_SCHEMA = {
@@ -108,8 +108,8 @@ RECALL_SCHEMA = {
 EPISODE_SCHEMA = {
     "name": "memory_get_episode",
     "description": (
-        "The original conversation turn a recalled memory came from (by the episode id shown "
-        "next to it), to check exact wording."
+        "The original conversation turn a recalled memory came from (by the id shown "
+        "in brackets before it), to check exact wording."
     ),
     "parameters": {
         "type": "object",
@@ -245,25 +245,28 @@ class TieredMemoryProvider(MemoryProvider):
             unsent = []
             for session_key in dict.fromkeys(item["session_id"] for item in batch):
                 group = [item for item in batch if item["session_id"] == session_key]
-                try:
-                    self._post(
-                        f"/v1/memories/{urllib.parse.quote(self._memory)}/turns",
-                        {
-                            "client": "hermes",
-                            "session_id": session_key,
-                            "turns": [item["turn"] for item in group],
-                        },
-                    )
-                except PermanentError as error:
-                    logger.warning(
-                        "tiered_memory: the service rejected %d turns (%s); dropped",
-                        len(group),
-                        error,
-                    )
-                except Exception as error:  # noqa: BLE001 - outage: keep for the next turn
-                    logger.warning("tiered_memory: could not save turns (%s); will retry", error)
-                    unsent.extend(group)
+                unsent += self._send(session_key, group)
             self._write_pending(unsent[-MAX_PENDING:])
+
+    def _send(self, session: str, group: list[dict]) -> list[dict]:
+        """Post one session's turns; returns those to keep for the next try."""
+        try:
+            self._post(
+                f"/v1/memories/{urllib.parse.quote(self._memory)}/turns",
+                {
+                    "client": "hermes",
+                    "session_id": session,
+                    "turns": [item["turn"] for item in group],
+                },
+            )
+        except PermanentError as error:
+            if len(group) > 1:  # find the turn the service rejects; the others are fine
+                return [kept for item in group for kept in self._send(session, [item])]
+            logger.warning("tiered_memory: the service rejected a turn (%s); dropped", error)
+        except Exception as error:  # noqa: BLE001 - outage: keep for the next turn
+            logger.warning("tiered_memory: could not save turns (%s); will retry", error)
+            return group
+        return []
 
     def _pending_locked(self):
         """Process-wide lock plus an flock on a lock file next to the spool."""
@@ -369,7 +372,8 @@ class TieredMemoryProvider(MemoryProvider):
                 return json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as error:
             detail = error.read().decode(errors="replace")[:300]
-            if 400 <= error.code < 500 and error.code not in (408, 429):
+            # Not 401, 403 or 404: a wrong token or URL can be corrected, so those turns wait.
+            if error.code in (400, 413, 422):
                 raise PermanentError(f"HTTP {error.code}: {detail}") from None
             raise RuntimeError(f"HTTP {error.code}: {detail}") from None
 

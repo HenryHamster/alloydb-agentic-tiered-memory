@@ -120,7 +120,9 @@ class Retainer:
             Message(Speaker.USER, user_msg, at, user_name),
             Message(Speaker.ASSISTANT, ai_msg, at, assistant_name),
         ]
-        return self.retain(scope, messages, episode_id=episode_id)
+        # A reply to a background task has no user text: store one message, not a blank one.
+        spoken = [message for message in messages if message.text.strip()]
+        return self.retain(scope, spoken or messages, episode_id=episode_id)
 
     def retain(
         self, scope: Scope, messages: Sequence[Message], *, episode_id: str | None = None

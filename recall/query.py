@@ -53,7 +53,15 @@ def _months_ago(now: datetime, months: int) -> datetime:
 
 
 def parse_time_phrase(text: str, now: datetime) -> TimeWindow | None:
-    """Resolves common relative time phrases without an LLM; returns None when none match."""
+    """Resolves common relative time phrases without an LLM; returns None when none match or
+    the dates fall outside the calendar ("last 3000 years")."""
+    try:
+        return _time_phrase_window(text, now)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _time_phrase_window(text: str, now: datetime) -> TimeWindow | None:
     now = as_aware(now)
     tz = now.tzinfo
     lowered = text.lower()
@@ -126,6 +134,8 @@ def parse_time_range(text: str | None, now: datetime) -> TimeWindow | None:
     tz = as_aware(now).tzinfo
     start = as_aware(datetime.fromisoformat(start_text), tz)
     end = as_aware(datetime.fromisoformat(end_text), tz)
+    # Agents write "no end" as 9999-12-31, which has no next day.
+    end = min(end, datetime(2200, 1, 1, tzinfo=tz))
     if len(end_text) == 10:  # a bare date includes that whole day
         end += timedelta(days=1)
     return TimeWindow(start, end)

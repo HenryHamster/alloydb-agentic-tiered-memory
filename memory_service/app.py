@@ -116,10 +116,11 @@ def create_server(service: MemoryService, *, default_memory: str | None = None) 
 
     @mcp.tool()
     async def get_episode(episode_id: str, ctx: Context) -> dict[str, Any]:
-        """The original conversation round a memory came from, to check exact wording.
+        """The original conversation round a memory came from, to check exact wording. For an
+        observation, use get_supporting.
 
         Args:
-            episode_id: The episode id shown next to a recalled memory.
+            episode_id: The id in brackets before a recalled fact or message.
         """
         name, project = selected(ctx)
         return await anyio.to_thread.run_sync(

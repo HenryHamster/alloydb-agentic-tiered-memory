@@ -134,15 +134,16 @@ def test_rest_and_mcp_endpoints_with_token(service):
     from memory_service.app import create_app
 
     app = create_app(service, token="secret")
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=18766, log_level="error"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     while not server.started:
         time.sleep(0.05)
+    port = server.servers[0].sockets[0].getsockname()[1]
 
     def call(method, path, body=None, token="secret", headers=None):
         request = urllib.request.Request(
-            "http://127.0.0.1:18766" + path,
+            f"http://127.0.0.1:{port}{path}",
             method=method,
             data=json.dumps(body).encode() if body is not None else None,
             headers={
@@ -196,6 +197,7 @@ def test_rest_and_mcp_endpoints_with_token(service):
 
 def test_transient_errors_are_told_apart_from_permanent_ones():
     from memory_service.core import _is_transient
+    from shared.llm import ProviderError
 
     class APIError(Exception):
         def __init__(self, code):
@@ -203,6 +205,11 @@ def test_transient_errors_are_told_apart_from_permanent_ones():
 
     assert _is_transient(ConnectionRefusedError()) and _is_transient(TimeoutError())
     assert _is_transient(APIError(429)) and _is_transient(APIError(503))
+    limited = APIError("rate_limit_exceeded")
+    limited.status_code = 429
+    assert _is_transient(limited)
+    assert _is_transient(ProviderError("busy", retryable=True))
+    assert not _is_transient(ProviderError("bad key"))
     assert not _is_transient(APIError(400)) and not _is_transient(ValueError("bad output"))
     try:
         try:
@@ -275,3 +282,21 @@ def test_recall_failure_does_not_reset_the_worker_system(service):
         service.recall("pytest-b", "q")
     assert service.system("retain") is worker  # only the recall system was dropped
     assert "recall" not in service._systems
+
+
+def test_text_postgres_cannot_store_does_not_block_the_batch(service):
+    turns = [
+        {"id": "n1", "user": "log \x00 line", "assistant": "cut emoji \ud83d"},
+        {"id": "n2", "user": "next turn", "assistant": "ok"},
+    ]
+    sent = service.enqueue("pytest-n", turns, client="cc", session_id="s")
+    assert sent["queued"] == 2
+    assert service.retain_one() and service.retain_one()
+    assert [t[2:] for t in service.fake.retained] == [
+        ("log  line", "cut emoji ?"),
+        ("next turn", "ok"),
+    ]
+    assert service.recall("pytest-n", "what \x00?", queries=["\ud83d x"])["searched"] == [
+        "what ?",
+        "? x",
+    ]

@@ -24,8 +24,12 @@ def server():
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if state["up"] == "400":
+            if state["up"] == "400" and any(t["user"] == "bad" for t in body["turns"]):
                 self.send_response(400)
+                self.end_headers()
+                return
+            if state["up"] == "401":
+                self.send_response(401)
                 self.end_headers()
                 return
             if not state["up"]:
@@ -102,6 +106,21 @@ def test_rejected_turns_are_dropped_not_retried(server, monkeypatch, tmp_path):
     p = provider(monkeypatch, tmp_path, url)
     state["up"] = "400"
     p.sync_turn("bad", "reply")
+    assert not (tmp_path / "tiered_memory_pending.jsonl").exists()
+
+
+def test_a_wrong_token_keeps_turns_and_a_bad_turn_does_not_take_others_with_it(
+    server, monkeypatch, tmp_path
+):
+    url, received, state = server
+    p = provider(monkeypatch, tmp_path, url)
+    state["up"] = "401"
+    p.sync_turn("one", "r")
+    p.sync_turn("bad", "r")
+    assert len((tmp_path / "tiered_memory_pending.jsonl").read_text().splitlines()) == 2
+    state["up"] = "400"
+    p.sync_turn("two", "r")
+    assert [t["user"] for _, _, body in received for t in body["turns"]] == ["one", "two"]
     assert not (tmp_path / "tiered_memory_pending.jsonl").exists()
 
 

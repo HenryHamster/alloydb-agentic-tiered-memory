@@ -12,7 +12,7 @@ connect talks to it over HTTP:
   no model call on the service. A skill (Claude Code) or a system-prompt block (Hermes)
   tells the agent when and how to call it.
 
-A **memory** is a name, such as `henry`. A client either attaches to an existing memory or
+A **memory** is a name, such as `my-memory`. A client either attaches to an existing memory or
 creates one. Clients that use the same name share everything in it. Clients that use
 different names see nothing of each other. Both connect scripts default to your login name,
 so your Claude Code projects and your Hermes agent share one memory unless you pick another
@@ -45,8 +45,9 @@ Options:
 - `--port`
 - `--default-memory NAME` sets the memory for MCP clients that send no memory name.
 
-To use other models, add `LLM_PROVIDER`, `LLM_MODEL` or `MEMORY_MAINTENANCE_MODEL` to that
-`.env` and re-run the script. See [LLM generation](CANDIDATE.md#llm-generation).
+To use other models, add `LLM_PROVIDER` (`anthropic` or `openai`), its `ANTHROPIC_API_KEY` or
+`OPENAI_API_KEY`, and `LLM_MODEL` or `MEMORY_MAINTENANCE_MODEL` to that `.env` and re-run the
+script. `OPENAI_BASE_URL` selects another endpoint that supports the OpenAI Responses API. See [LLM generation](CANDIDATE.md#llm-generation).
 
 Check it:
 
@@ -63,7 +64,7 @@ volume.
 You need Node 18+ and the `claude` CLI on the client machine.
 
 ```bash
-node scripts/connect.mjs --url http://<server>:8765 --token <token> --project /path/to/project [--memory henry]
+node scripts/connect.mjs --url http://<server>:8765 --token <token> --project /path/to/project [--memory my-memory]
 ```
 
 The script does three things:
@@ -81,8 +82,8 @@ The plugin adds three pieces:
   service's MCP endpoint.
 - The `tiered-memory` skill, which tells the agent when to recall and how to write the search.
 - A Stop hook (`clients/claude-code/retain-hook.mjs`) that sends each new turn to the service
-  when the agent finishes replying. It never blocks the session. A turn that could not be
-  sent goes with the next one.
+  when the agent finishes replying. If the service cannot be reached, it waits at most 4
+  seconds, and the turn is sent the next time any connected session finishes a reply.
 
 Other commands:
 
@@ -94,7 +95,7 @@ Other commands:
 Run this with Hermes' own Python, which has PyYAML:
 
 ```bash
-python3 scripts/connect-hermes.py --url http://<server>:8765 --token <token> [--memory henry] [--hermes-home ~/.hermes]
+python3 scripts/connect-hermes.py --url http://<server>:8765 --token <token> [--memory my-memory] [--hermes-home ~/.hermes]
 ```
 
 The script makes these changes, then you restart Hermes:
@@ -122,10 +123,10 @@ headers:
 
 ```
 Authorization: Bearer <token>
-X-Memory-Name: henry
+X-Memory-Name: my-memory
 ```
 
-Clients that cannot set headers can use `?memory=henry` instead. Copy
+Clients that cannot set headers can use `?memory=my-memory` instead. Copy
 [skills/tiered-memory/SKILL.md](../skills/tiered-memory/SKILL.md) into the agent's
 instructions if it has no skills. To save turns, POST them to the REST API:
 
@@ -154,7 +155,8 @@ The result has these fields:
 - `time_window`: the time window that was applied.
 - `warnings`: for example, an unreadable `time_range`.
 
-Each memory line carries an episode id. `get_episode` returns the original turn behind it.
+Each memory line starts with an id in brackets. `get_episode` returns the original turn behind a
+fact or message; `get_supporting` returns the facts behind an observation.
 
 ## Notes and limits
 

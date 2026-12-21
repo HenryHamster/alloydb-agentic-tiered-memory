@@ -28,6 +28,7 @@ def main(argv=None):
     )
     log = logging.getLogger("memory_service")
 
+    import psycopg2
     import uvicorn
 
     from memory_service.app import build_service_from_env, create_app
@@ -39,10 +40,10 @@ def main(argv=None):
         try:
             applied = migrate(service.connect)
             break
-        except Exception as error:  # noqa: BLE001
+        except psycopg2.OperationalError as error:
             if attempt == 59:
                 raise
-            log.info("Waiting for the database (%s)", type(error).__name__)
+            log.info("Waiting for the database: %s", str(error).strip())
             time.sleep(2)
     if applied:
         log.info("Applied schema: %s", ", ".join(applied))

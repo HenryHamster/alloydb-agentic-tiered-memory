@@ -9,7 +9,7 @@ from retain.observations import GeminiObservationBuilder
 from tiered_memory import TieredMemory, cap_text
 
 NOW = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
-SCOPE = Scope("henry", "henry", "s1")
+SCOPE = Scope("alex", "alex", "s1")
 
 
 def test_cap_text_keeps_head_and_tail():
@@ -60,6 +60,13 @@ def test_agent_plan_falls_back_to_the_rule_parser_and_reports_bad_ranges():
     assert warnings and "time_range ignored" in warnings[0]
 
 
+def test_agent_plan_survives_dates_outside_the_calendar():
+    plan, warnings = agent_plan("q", NOW, time_range="2026-12-01/9999-12-31")
+    assert plan.window.start.date().isoformat() == "2026-12-01" and plan.window.end > NOW
+    assert warnings == []
+    assert agent_plan("the last 3000 years of history", NOW)[0].window is None
+
+
 class _Fact:
     def __init__(self, fact_id, entity):
         self.fact_id = fact_id
@@ -97,3 +104,28 @@ def test_observation_runs_are_bounded_and_skipped_groups_keep_their_observation(
     # a and b have 3 unseen facts each, c only 1: one of a/b is summarized, c stays open.
     assert all(o.valid_to is None for o in written)
     assert {o.entity_id for o in written} <= {"a", "b"}
+
+
+def test_a_failed_or_declined_summary_neither_aborts_nor_starves_the_run():
+    facts = [_Fact(f"{entity}{i}", entity) for entity in "abc" for i in range(3)]
+    store = Mock()
+    store.facts_for_observations.side_effect = lambda reader: list(facts)
+    store.observations_for.return_value = []
+    builder = GeminiObservationBuilder(
+        None, store, lambda texts: [[0.0] * 3 for _ in texts], max_groups=2
+    )
+    seen = []
+
+    def summarize(group, previous=None):
+        seen.append(group[0].entity_ids[0])
+        if seen[-1] == "a":
+            raise ValueError("Observation provenance must match its supporting facts")
+        return None if seen[-1] == "b" else "summary"
+
+    builder._summarize = summarize
+    assert builder.consolidate(SCOPE) == [] and seen == ["a", "b"]
+    assert [o.entity_id for o in builder.consolidate(SCOPE)] == ["c"]
+    facts.append(_Fact("a9", "a"))  # new evidence: worth another try
+    seen.clear()
+    builder.consolidate(SCOPE)
+    assert "a" in seen and "b" not in seen

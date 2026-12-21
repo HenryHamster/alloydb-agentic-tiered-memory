@@ -1,7 +1,7 @@
 """MCP server: exposes the tiered memory system as tools any MCP agent can call.
 
-Run with `python -m mcp_server` (stdio transport). The Claude Code plugin in
-.claude-plugin/plugin.json starts it this way.
+Run with `python -m mcp_server` (stdio transport). This is the older single-process path; the
+Claude Code plugin connects to the always-on service in memory_service/ instead.
 
 Scope comes from the environment, never from the model, matching Scope's contract:
 
