@@ -1,6 +1,8 @@
 """Offline checks for the MCP server: scope from env, lazy build, tool wiring."""
 
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -175,7 +177,10 @@ def test_the_memory_service_recalls_while_the_ranking_model_is_down(monkeypatch)
     monkeypatch.delenv("MEMORY_RANKING", raising=False)
     monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace(close=lambda: None))
 
+    calls = []
+
     def rank_unavailable(*args):
+        calls.append(args)
         raise RuntimeError("ai.rank unavailable")
 
     monkeypatch.setattr(AlloyDBReranker, "_fetch", rank_unavailable)
@@ -191,6 +196,25 @@ def test_the_memory_service_recalls_while_the_ranking_model_is_down(monkeypatch)
     found = service.recall("club", "Inception")
     assert "Inception" in found["context"]
     assert found["warnings"] == ["the ranking model is unavailable; results are in search order"]
+    service.recall("club", "Inception")
+    assert len(calls) == 1  # not asked again right after a failure
+    system.recaller.reranker._paused_until = 0.0
+    service.recall("club", "Inception")
+    assert len(calls) == 2
+
+
+def test_a_hanging_ranking_model_is_cut_off():
+    release = threading.Event()
+    reranker = AlloyDBReranker(None, timeout_seconds=0.05)
+    reranker._fetch = lambda *args: release.wait(10) and []
+    started = time.monotonic()
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="ai.rank failed"):
+                reranker("q", ["text"])
+        assert time.monotonic() - started < 5
+    finally:
+        release.set()
 
 
 def test_invalid_ranking_is_a_configuration_error(monkeypatch):

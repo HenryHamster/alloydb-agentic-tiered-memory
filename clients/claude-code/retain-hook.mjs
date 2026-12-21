@@ -76,12 +76,14 @@ export async function turnsFromTranscript(path, lastReply = "") {
     }
   }
   const last = typeof lastReply === "string" ? lastReply.trim() : "";
-  if (current && last && !current.assistant.endsWith(last)) {
+  if (current && last && !squeeze(current.assistant).endsWith(squeeze(last))) {
     current.assistant += (current.assistant ? "\n\n" : "") + last;
   }
   if (current && current.assistant) turns.push(current);
   return turns.map(({ id, user, assistant, at }) => ({ id, user, assistant, at }));
 }
+
+const squeeze = (text) => text.replace(/\s+/g, " ");
 
 // Context blocks the app puts in front of a prompt, and output of local commands.
 const APP_BLOCKS = /^(?:\s*<(system-reminder|artifact-view-context|local-command-[a-z]+|bash-[a-z]+)\b[^>]*>[\s\S]*?<\/\1>)+/;
@@ -141,7 +143,13 @@ function readJson(file) {
 function writeJson(file, value) {
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-  renameSync(tmp, file);
+  try {
+    renameSync(tmp, file);
+  } catch {
+    // Windows refuses while another hook has the file open.
+    writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+    rmSync(tmp, { force: true });
+  }
 }
 
 // What was sent of each turn: {turn id: {parts, user: mark, assistant: mark}}.
@@ -149,6 +157,15 @@ function readSent(file) {
   const saved = readJson(file);
   if (Array.isArray(saved)) return Object.fromEntries(saved.map((id) => [id, {}])); // 0.2.0 format
   return saved && typeof saved === "object" ? saved : {};
+}
+
+// Of two marks for a turn, the one with more parts sent is the current one.
+function mergeSent(sent, marks) {
+  const merged = { ...sent };
+  for (const [id, m] of Object.entries(marks || {})) {
+    if (!merged[id] || (m.parts || 0) > (merged[id].parts || 0)) merged[id] = m;
+  }
+  return merged;
 }
 
 const mark = (text) => ({ length: text.length, hash: createHash("sha256").update(text).digest("hex").slice(0, 16) });
@@ -223,7 +240,7 @@ async function catchUp(dir, url, memory) {
       continue;
     }
     const sentFile = fileFor(dir, "sent", note.sessionId);
-    writeJson(sentFile, { ...note.marks, ...readSent(sentFile) });
+    writeJson(sentFile, mergeSent(readSent(sentFile), note.marks));
     rmSync(file, { force: true });
   }
 }
@@ -246,19 +263,24 @@ async function main() {
   const dir = stateDir();
   const sentFile = fileFor(dir, "sent", sessionId);
   const noteFile = fileFor(dir, "unsent", sessionId);
-  const sent = readSent(sentFile);
+  // This session's failed turns go again exactly as they were: the service may have stored them
+  // and only its answer got lost. Text added since then continues them.
+  const note = readJson(noteFile);
+  const failed = note?.url === url && note.memory === memory && Array.isArray(note.turns) ? note : { turns: [], marks: {} };
+  const sent = mergeSent(readSent(sentFile), failed.marks);
   const all = await turnsFromTranscript(transcript, input.last_assistant_message);
   const { fresh, marks } = unsentTurns(all, sent);
+  const turns = [...failed.turns, ...fresh];
   log(`session ${sessionId}: ${all.length} turns in transcript, ${fresh.length} new`);
-  if (fresh.length) {
-    const batch = { sessionId, cwd, turns: fresh };
+  if (turns.length) {
+    const batch = { sessionId, cwd, turns };
     try {
       await post(url, memory, batch);
     } catch (error) {
-      writeJson(noteFile, { url, memory, marks, ...batch });
+      writeJson(noteFile, { url, memory, marks: { ...failed.marks, ...marks }, ...batch });
       throw error;
     }
-    writeJson(sentFile, { ...sent, ...marks });
+    writeJson(sentFile, mergeSent(mergeSent(readSent(sentFile), sent), marks));
   }
   rmSync(noteFile, { force: true });
   await catchUp(dir, url, memory);

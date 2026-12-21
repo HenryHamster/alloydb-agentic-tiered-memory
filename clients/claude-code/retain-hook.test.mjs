@@ -160,6 +160,15 @@ test("turns missed during an outage are sent by a later session, exactly once", 
     got = [];
     assert.equal(await run("a", [...two, says("final")], "final"), 0);
     assert.deepEqual(got, [["second", "partial\n\nfinal"]]);
+    // The service stores a turn but its answer gets lost, then the turn grows.
+    const three = [user("c1", "go"), says("one")];
+    status = 503;
+    await run("c", three, "one");
+    await run("c", [...three, says("two")], "two");
+    status = 200;
+    got = [];
+    assert.equal(await run("c", [...three, says("two"), says("three")], "three"), 0);
+    assert.deepEqual(got, [["go", "one"], ["", "two"], ["", "three"]]);
     // A damaged state file resends (the service ignores repeats) instead of failing for good.
     writeFileSync(join(state, "sent-a.json"), "[");
     got = [];

@@ -435,6 +435,9 @@ _ASKS_DATE = re.compile(
 )
 
 
+RERANK_TIMEOUT_SECONDS = 5
+
+
 def build_recaller(
     conn_factory,
     genai_client=None,
@@ -465,11 +468,17 @@ def build_recaller(
         if genai_client is None:
             raise ValueError("Recall requires a text generator or a Gemini client")
         generate = GeminiGenerator(genai_client)
+    reranker = None
+    if config.ranking == "ai.rank":
+        # A starting ranker can hang for a minute; a warm one answers in well under a second.
+        reranker = AlloyDBReranker(
+            conn_factory, timeout_seconds=RERANK_TIMEOUT_SECONDS if config.rerank_fallback else None
+        )
     return Recaller(
         store=AlloyDBRecallStore(conn_factory, reflect_enabled=reflect_store is not None),
         # Same model as the write path, so query and fact vectors are comparable.
         embedder=GeminiEmbedder(embedding_client),
-        reranker=AlloyDBReranker(conn_factory) if config.ranking == "ai.rank" else None,
+        reranker=reranker,
         generate=generate,
         config=config,
         reflect_store=reflect_store,
