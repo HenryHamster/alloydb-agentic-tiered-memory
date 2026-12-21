@@ -1,7 +1,7 @@
 # Integrated candidate
 
 `tiered_memory.build_memory_system` connects the production Retain stages, AlloyDB
-Recall, Reflect and Valkey. Apply schemas 004, 005 and 006. Enable
+Recall and Reflect. Apply schemas 004, 005 and 006. Enable
 Discovery Engine and grant the AlloyDB service agent `roles/discoveryengine.viewer`
 for `ai.rank`; the database AI query engine flag must already be enabled.
 
@@ -37,8 +37,8 @@ legacy `GEMINI_MODEL` when `LLM_MODEL` is unset. The Claude and OpenAI adapters 
 their model's default reasoning settings.
 
 Generation sends the prompts for memory operations to the selected provider. All
-providers still use AlloyDB for memory and `ai.rank()` reranking, Valkey for the session
-window, and Vertex AI `text-embedding-005` in `REGION` for 768-dimensional embeddings.
+providers still use AlloyDB for memory and `ai.rank()` reranking,
+and Vertex AI `text-embedding-005` in `REGION` for 768-dimensional embeddings.
 Google application credentials are still required.
 
 ## Benchmark

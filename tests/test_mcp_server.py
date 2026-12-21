@@ -165,6 +165,34 @@ def test_backend_ranking_is_explicit(monkeypatch, ranking):
         system.close()
 
 
+def test_the_memory_service_recalls_while_the_ranking_model_is_down(monkeypatch):
+    from google import genai
+
+    from memory_service.core import MemoryService
+    from tiered_memory import build_memory_system_from_env
+
+    monkeypatch.setenv("PROJECT_ID", "test-project")
+    monkeypatch.delenv("MEMORY_RANKING", raising=False)
+    monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace(close=lambda: None))
+
+    def rank_unavailable(*args):
+        raise RuntimeError("ai.rank unavailable")
+
+    monkeypatch.setattr(AlloyDBReranker, "_fetch", rank_unavailable)
+    system, _ = build_memory_system_from_env(service=True)
+    assert system.recaller.embedder.attempts < system.retainer.embedder.attempts
+    memories = Memories()
+    memories.fact("The club picked Inception.", scope=Scope("club", "club", "s"))
+    system.recaller.store = memories.store
+    system.recaller.embedder = embed
+    system.recaller.reflect_store = None
+    service = MemoryService(None, lambda: system)
+    monkeypatch.setattr(service, "_exists", lambda name: True)
+    found = service.recall("club", "Inception")
+    assert "Inception" in found["context"]
+    assert found["warnings"] == ["the ranking model is unavailable; results are in search order"]
+
+
 def test_invalid_ranking_is_a_configuration_error(monkeypatch):
     monkeypatch.setenv("PROJECT_ID", "test-project")
     monkeypatch.setenv("MEMORY_RANKING", "auto")

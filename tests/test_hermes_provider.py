@@ -59,7 +59,7 @@ def server():
 
 def provider(monkeypatch, tmp_path, url, **init):
     monkeypatch.setenv("MEMORY_SERVICE_URL", url)
-    monkeypatch.setenv("MEMORY_NAME", "Henry")
+    monkeypatch.setenv("MEMORY_NAME", "Alex")
     monkeypatch.setenv("MEMORY_SERVICE_TOKEN", "tok")
     p = plugin.TieredMemoryProvider()
     assert p.is_available()
@@ -73,7 +73,7 @@ def test_turns_are_sent_spooled_when_down_and_resent(server, monkeypatch, tmp_pa
     p = provider(monkeypatch, tmp_path, url)
     p.sync_turn("We picked Omni", "Noted")
     path, auth, body = received[-1]
-    assert path == "/v1/memories/henry/turns" and auth == "Bearer tok"
+    assert path == "/v1/memories/alex/turns" and auth == "Bearer tok"
     assert body["client"] == "hermes" and body["session_id"] == "s1"
     assert body["turns"][0]["user"] == "We picked Omni" and body["turns"][0]["id"].startswith("s1:")
 
@@ -138,3 +138,17 @@ def test_concurrent_chats_never_lose_spooled_turns(server, monkeypatch, tmp_path
         t.join()
     lines = (tmp_path / "tiered_memory_pending.jsonl").read_text().splitlines()
     assert len(lines) == 40
+
+
+def test_spooled_turns_stay_with_the_memory_they_were_said_to(server, monkeypatch, tmp_path):
+    url, received, state = server
+    p = provider(monkeypatch, tmp_path, url)
+    state["up"] = False
+    p.sync_turn("for alex", "r")
+    state["up"] = True
+    p._memory = "work"
+    p.sync_turn("for work", "r")
+    p._memory = "alex"
+    p.sync_turn("back", "r")
+    sent = [(path.split("/")[3], [t["user"] for t in body["turns"]]) for path, _, body in received]
+    assert sent == [("work", ["for work"]), ("alex", ["for alex", "back"])]

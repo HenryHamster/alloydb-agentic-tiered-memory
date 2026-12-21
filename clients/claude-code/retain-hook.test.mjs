@@ -1,14 +1,14 @@
 // node --test clients/claude-code/retain-hook.test.mjs  (no dependencies)
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { projectName, turnsFromTranscript } from "./retain-hook.mjs";
+import { projectName, turnsFromTranscript, unsentTurns } from "./retain-hook.mjs";
 
 test("project names are valid service fields", () => {
   assert.equal(projectName("/x/.dotfiles"), "dotfiles");
@@ -113,31 +113,59 @@ test("a reply to a background task is a turn of its own, and no prompt is lost",
   );
 });
 
-test("turns missed during an outage are sent by a later session", async () => {
+test("text added to a turn after it was sent goes out as a continuation, once", () => {
+  const turn = (assistant) => [{ id: "u1", user: "go", assistant, at: "t" }];
+  const first = unsentTurns(turn("done"), {});
+  assert.deepEqual(first.fresh.map((t) => [t.id, t.user, t.assistant]), [["u1", "go", "done"]]);
+  assert.equal(unsentTurns(turn("done"), first.marks).fresh.length, 0);
+  const more = unsentTurns(turn("done\n\nand checked"), first.marks);
+  assert.deepEqual(more.fresh.map((t) => [t.id, t.user, t.assistant]), [["u1:2", "", "and checked"]]);
+  assert.equal(unsentTurns(turn("done\n\nand checked"), more.marks).fresh.length, 0);
+  assert.equal(unsentTurns(turn("rewritten, longer"), first.marks).fresh.length, 0);
+  assert.equal(unsentTurns(turn("done, more"), { u1: {} }).fresh.length, 0); // state from 0.2.0
+});
+
+test("turns missed during an outage are sent by a later session, exactly once", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hook-"));
-  let up = false;
-  const got = [];
+  const state = join(dir, "tiered-memory");
+  let status = 503;
+  let got = [];
   const server = createServer((request, response) => {
     let body = "";
     request.on("data", (d) => (body += d)).on("end", () => {
-      if (up) got.push(...JSON.parse(body).turns.map((t) => t.user));
-      response.writeHead(up ? 200 : 503).end("{}");
+      if (status === 200) got.push(...JSON.parse(body).turns.map((t) => [t.user, t.assistant]));
+      response.writeHead(status).end("{}");
     });
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  const run = (id) => {
-    writeFileSync(join(dir, `${id}.jsonl`), [user(id, `prompt ${id}`), says("r")].map((l) => JSON.stringify(l)).join("\n"));
-    const env = { ...process.env, CLAUDE_CONFIG_DIR: dir, MEMORY_NAME: "m", MEMORY_SERVICE_URL: `http://127.0.0.1:${server.address().port}` };
+  const run = (id, lines, last, memory = "m") => {
+    writeFileSync(join(dir, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n"));
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: dir, MEMORY_NAME: memory, MEMORY_SERVICE_URL: `http://127.0.0.1:${server.address().port}` };
     const child = spawn(process.execPath, [fileURLToPath(new URL("./retain-hook.mjs", import.meta.url))], { env, stdio: ["pipe", "ignore", "ignore"] });
-    child.stdin.end(JSON.stringify({ transcript_path: join(dir, `${id}.jsonl`), session_id: id, cwd: dir }));
+    child.stdin.end(JSON.stringify({ transcript_path: join(dir, `${id}.jsonl`), session_id: id, cwd: dir, last_assistant_message: last }));
     return new Promise((done) => child.on("exit", done));
   };
   try {
-    assert.equal(await run("a"), 0);
-    up = true;
-    assert.equal(await run("b"), 0);
-    assert.equal(await run("b"), 0);
-    assert.deepEqual(got, ["prompt b", "prompt a"]);
+    const one = [user("a1", "first"), says("r1")];
+    assert.equal(await run("a", one, "r1"), 0);
+    // Notes for another memory, and a damaged one, must not hold up the rest.
+    for (const other of ["o1", "o2", "o3"]) await run(other, [user(other, other), says("x")], "x", "other");
+    writeFileSync(join(state, "unsent-0.json"), "{");
+    // Session a is working on a second prompt when session b finishes.
+    const two = [...one, user("a2", "second"), says("partial")];
+    writeFileSync(join(dir, "a.jsonl"), two.map((l) => JSON.stringify(l)).join("\n"));
+    status = 200;
+    assert.equal(await run("b", [user("b1", "hello"), says("hi")], "hi"), 0);
+    assert.deepEqual(got, [["hello", "hi"], ["first", "r1"]]);
+    got = [];
+    assert.equal(await run("a", [...two, says("final")], "final"), 0);
+    assert.deepEqual(got, [["second", "partial\n\nfinal"]]);
+    // A damaged state file resends (the service ignores repeats) instead of failing for good.
+    writeFileSync(join(state, "sent-a.json"), "[");
+    got = [];
+    assert.equal(await run("a", [...two, says("final")], "final"), 0);
+    assert.equal(got.length, 2);
+    assert.deepEqual(readdirSync(state).filter((f) => f.startsWith("unsent-") || f.endsWith(".tmp")).sort(), ["unsent-o1.json", "unsent-o2.json", "unsent-o3.json"]);
   } finally {
     server.close();
     rmSync(dir, { recursive: true });

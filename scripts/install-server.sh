@@ -57,9 +57,10 @@ mv "$env_file.tmp" "$env_file"
 cd "$dir"
 docker compose up -d --build
 port="$(get MEMORY_PORT)"
+host="$(get MEMORY_BIND)"; [ "$host" = 0.0.0.0 ] && host=127.0.0.1
 echo -n "Waiting for the memory service"
 for _ in $(seq 1 90); do
-  if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+  if curl -fsS "http://$host:$port/health" >/dev/null 2>&1; then
     echo; echo "Memory service is up: http://$(hostname):$port"
     echo "Token: in $env_file (MEMORY_SERVICE_TOKEN). Connect a client with scripts/connect.mjs."
     exit 0

@@ -42,7 +42,7 @@ Use the [developer runner](docs/DEV_RUNNER.md) to start the shared VM/AlloyDB, r
 
 ## Configure and run
 
-The integrated candidate uses Retain, Recall, Reflect and a Valkey session window:
+The integrated candidate uses Retain, Recall and Reflect:
 
 ```bash
 # Apply sql/004_retain_schema.sql and sql/005_reflect_schema.sql first.

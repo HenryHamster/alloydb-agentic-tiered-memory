@@ -110,7 +110,7 @@ Optional SQL integration: point `DEV_TEST_DSN` at a **disposable PostgreSQL 16 +
 
 ## Run the worker on local Omni
 
-Set the [local database, Valkey, and ranking environment](MCP.md#local-alloydb-omni-and-valkey)
+Set the `DB_*` connection variables and `MEMORY_RANKING` (see [.env.example](../.env.example))
 and export `PROJECT_ID` for Vertex AI. Install the `vector` and `pg_trgm` extensions
 in a disposable local database and give the worker's DB user permission to create
 schemas there. The worker builds migrations 004–006 into a fresh schema for

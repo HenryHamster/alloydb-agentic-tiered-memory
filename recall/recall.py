@@ -76,6 +76,7 @@ class Recaller:
         self.clock = clock
         self.reflect_store = reflect_store
         self.strict = strict
+        self.rerank_strict = strict and not config.rerank_fallback
 
     def recall(
         self,
@@ -206,7 +207,7 @@ class Recaller:
                     self.reranker,
                     config.rerank_pool,
                     config.rerank_top,
-                    strict=self.strict,
+                    strict=self.rerank_strict,
                 )
                 stage.count = len(ranked)
                 stage.detail = {"reranked": reranked}
@@ -313,7 +314,7 @@ class Recaller:
             return [], {"candidates": 0}
         n = len(candidates)
         ranked, reranked = rerank(
-            plan.sub_queries, candidates, self.reranker, n, n, strict=self.strict
+            plan.sub_queries, candidates, self.reranker, n, n, strict=self.rerank_strict
         )
         if not reranked:
             return [], {"candidates": n, "reranked": False}
@@ -415,7 +416,7 @@ class Recaller:
         ]
         n = len(candidates)
         ranked, reranked = rerank(
-            plan.sub_queries, candidates, self.reranker, n, n, strict=self.strict
+            plan.sub_queries, candidates, self.reranker, n, n, strict=self.rerank_strict
         )
         if not reranked:
             return []

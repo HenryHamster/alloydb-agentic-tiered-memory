@@ -12,12 +12,20 @@ EMBEDDING_DIMENSIONS = 768
 class GeminiEmbedder:
     """Call text-embedding-005 in bounded batches and validate each returned vector."""
 
-    def __init__(self, client, *, model: str = "text-embedding-005", batch_size: int = 100):
+    def __init__(
+        self,
+        client,
+        *,
+        model: str = "text-embedding-005",
+        batch_size: int = 100,
+        attempts: int = RETRY_ATTEMPTS,
+    ):
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
         self.client = client
         self.model = model
         self.batch_size = batch_size
+        self.attempts = attempts
 
     def __call__(self, texts: Sequence[str]) -> list[list[float]]:
         texts = tuple(texts)
@@ -29,7 +37,7 @@ class GeminiEmbedder:
                 lambda batch=batch: self.client.models.embed_content(
                     model=self.model, contents=list(batch)
                 ),
-                RETRY_ATTEMPTS,
+                self.attempts,
             )
             embeddings = getattr(response, "embeddings", None)
             if not isinstance(embeddings, (list, tuple)) or len(embeddings) != len(batch):

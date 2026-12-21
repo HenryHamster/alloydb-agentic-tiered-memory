@@ -493,7 +493,8 @@ class MemoryService:
             raise BadRequest("max_tokens must be a number") from None
         with self._recall_lock:
             try:
-                context = self.system("recall").context(
+                system = self.system("recall")
+                context = system.context(
                     scope, query, query_time=now, max_tokens=max_tokens, plan=plan
                 )
             except Exception as error:
@@ -501,6 +502,10 @@ class MemoryService:
                     self._reset("recall")
                 raise
         result = context.recall
+        if result and system.recaller.reranker is not None:
+            ranked = [s.detail.get("reranked") for s in result.trace if s.stage == "rerank"]
+            if ranked and not any(ranked):
+                warnings.append("the ranking model is unavailable; results are in search order")
         return {
             "memory": name,
             "context": context.format(),

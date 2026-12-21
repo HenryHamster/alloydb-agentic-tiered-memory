@@ -116,6 +116,9 @@ class RecallConfig:
     # Without a reranker, search all tiers rather than assuming relevance.
     tier_min_hits: int = 3
     ranking: str = "ai.rank"
+    # Keep the fused search order when ai.rank fails, even in strict mode. The memory service
+    # sets it: after a restart the ranker needs about a minute, and it can have outages.
+    rerank_fallback: bool = False
 
     def __post_init__(self):
         if self.ranking not in ("ai.rank", "rrf"):

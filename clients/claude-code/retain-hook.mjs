@@ -11,7 +11,8 @@
 //   MEMORY_SERVICE_TOKEN  the service's bearer token
 //   MEMORY_NAME           the memory to attach to (created on first use)
 //   MEMORY_HOOK_LOG       optional file to append one diagnostic line per run
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -79,7 +80,7 @@ export async function turnsFromTranscript(path, lastReply = "") {
     current.assistant += (current.assistant ? "\n\n" : "") + last;
   }
   if (current && current.assistant) turns.push(current);
-  return turns.map(({ id, user, assistant, at }) => ({ id, user: cap(user), assistant: cap(assistant), at }));
+  return turns.map(({ id, user, assistant, at }) => ({ id, user, assistant, at }));
 }
 
 // Context blocks the app puts in front of a prompt, and output of local commands.
@@ -126,15 +127,57 @@ function stateDir() {
   return dir;
 }
 
-// Sends the session's turns that were not sent before; throws when the service did not take them.
-async function sendSession(dir, url, memory, { transcript, sessionId, cwd, lastReply }) {
-  const file = join(dir, `sent-${sessionId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
-  const sent = new Set(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : []);
-  const all = await turnsFromTranscript(transcript, lastReply);
-  const fresh = all.filter((t) => t.id && !sent.has(t.id));
-  log(`session ${sessionId}: ${all.length} turns in transcript, ${fresh.length} new`);
-  if (!fresh.length) return;
+const fileFor = (dir, kind, sessionId) => join(dir, `${kind}-${sessionId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
 
+// null when the file is missing or damaged; for sent-*.json the service then ignores the repeats.
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeJson(file, value) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+// What was sent of each turn: {turn id: {parts, user: mark, assistant: mark}}.
+function readSent(file) {
+  const saved = readJson(file);
+  if (Array.isArray(saved)) return Object.fromEntries(saved.map((id) => [id, {}])); // 0.2.0 format
+  return saved && typeof saved === "object" ? saved : {};
+}
+
+const mark = (text) => ({ length: text.length, hash: createHash("sha256").update(text).digest("hex").slice(0, 16) });
+
+// The text added since `sent`, or "" when nothing was (or the start no longer matches).
+function added(text, sent) {
+  if (!sent || text.length <= sent.length || mark(text.slice(0, sent.length)).hash !== sent.hash) return "";
+  return text.slice(sent.length).trim();
+}
+
+// The turns to send now and the marks to save once the service has them. A turn that grew after
+// it was sent (a Stop hook made Claude go on, say) continues under a new id.
+export function unsentTurns(turns, sent) {
+  const fresh = [];
+  const marks = {};
+  for (const t of turns) {
+    if (!t.id) continue;
+    const before = sent[t.id];
+    const user = before ? added(t.user, before.user) : t.user;
+    const assistant = before ? added(t.assistant, before.assistant) : t.assistant;
+    if (before && !user && !assistant) continue;
+    const parts = (before?.parts || 0) + 1;
+    fresh.push({ id: before ? `${t.id}:${parts}` : t.id, user: cap(user), assistant: cap(assistant), at: t.at });
+    marks[t.id] = { parts, user: mark(t.user), assistant: mark(t.assistant) };
+  }
+  return { fresh, marks };
+}
+
+async function post(url, memory, { sessionId, cwd, turns }) {
   const headers = { "Content-Type": "application/json" };
   if (process.env.MEMORY_SERVICE_TOKEN) headers.Authorization = `Bearer ${process.env.MEMORY_SERVICE_TOKEN}`;
   const response = await fetch(`${url}/v1/memories/${encodeURIComponent(memory)}/turns`, {
@@ -144,15 +187,45 @@ async function sendSession(dir, url, memory, { transcript, sessionId, cwd, lastR
       client: "claude-code",
       session_id: sessionId,
       project: cwd ? projectName(cwd) : undefined,
-      turns: fresh,
+      turns,
     }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const answer = await response.text();
-  if (!response.ok) throw new Error(`the memory service answered ${response.status}: ${answer.slice(0, 300)}`);
-  log(`sent ${fresh.length} turns to ${memory}: ${answer.slice(0, 200)}`);
-  for (const t of fresh) sent.add(t.id);
-  writeFileSync(file, JSON.stringify([...sent]));
+  if (!response.ok) {
+    const error = new Error(`the memory service answered ${response.status}: ${answer.slice(0, 300)}`);
+    error.rejected = [400, 413, 422].includes(response.status); // resending will not help
+    throw error;
+  }
+  log(`sent ${turns.length} turns of ${sessionId} to ${memory}: ${answer.slice(0, 200)}`);
+}
+
+// Turns other sessions could not send (they may never reply again). A note holds exactly the
+// turns that failed, so a session that is still working is not saved half-finished.
+async function catchUp(dir, url, memory) {
+  const notes = readdirSync(dir).filter((name) => name.startsWith("unsent-") && name.endsWith(".json"));
+  let tried = 0;
+  for (const name of notes) {
+    const file = join(dir, name);
+    const note = readJson(file);
+    if (!note?.sessionId || !Array.isArray(note.turns)) {
+      rmSync(file, { force: true });
+      continue;
+    }
+    if (note.url !== url || note.memory !== memory) continue;
+    if (++tried > MAX_CATCH_UP) return;
+    try {
+      await post(url, memory, note);
+    } catch (error) {
+      if (!error.rejected) throw error;
+      log(`dropped the turns in ${name}: ${error.message}`);
+      rmSync(file, { force: true });
+      continue;
+    }
+    const sentFile = fileFor(dir, "sent", note.sessionId);
+    writeJson(sentFile, { ...note.marks, ...readSent(sentFile) });
+    rmSync(file, { force: true });
+  }
 }
 
 async function main() {
@@ -170,25 +243,25 @@ async function main() {
     return;
   }
 
-  // A session that could not be saved leaves a note, so that a later session saves it even if
-  // this one never replies again.
   const dir = stateDir();
-  const note = `unsent-${sessionId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`;
-  const session = { transcript, sessionId, cwd, lastReply: input.last_assistant_message };
-  try {
-    await sendSession(dir, url, memory, session);
-  } catch (error) {
-    writeFileSync(join(dir, note), JSON.stringify({ url, memory, session }), { mode: 0o600 });
-    throw error;
+  const sentFile = fileFor(dir, "sent", sessionId);
+  const noteFile = fileFor(dir, "unsent", sessionId);
+  const sent = readSent(sentFile);
+  const all = await turnsFromTranscript(transcript, input.last_assistant_message);
+  const { fresh, marks } = unsentTurns(all, sent);
+  log(`session ${sessionId}: ${all.length} turns in transcript, ${fresh.length} new`);
+  if (fresh.length) {
+    const batch = { sessionId, cwd, turns: fresh };
+    try {
+      await post(url, memory, batch);
+    } catch (error) {
+      writeJson(noteFile, { url, memory, marks, ...batch });
+      throw error;
+    }
+    writeJson(sentFile, { ...sent, ...marks });
   }
-  rmSync(join(dir, note), { force: true });
-  for (const name of readdirSync(dir).filter((f) => f.startsWith("unsent-")).slice(0, MAX_CATCH_UP)) {
-    const file = join(dir, name);
-    const other = JSON.parse(readFileSync(file, "utf8"));
-    if (other.url !== url || other.memory !== memory) continue;
-    if (existsSync(other.session.transcript)) await sendSession(dir, url, memory, other.session);
-    rmSync(file, { force: true });
-  }
+  rmSync(noteFile, { force: true });
+  await catchUp(dir, url, memory);
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("retain-hook.mjs")) {

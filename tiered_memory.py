@@ -9,7 +9,7 @@ import logging
 import os
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 
@@ -23,6 +23,7 @@ from retain.embeddings import GeminiEmbedder
 from retain.models import Message, Speaker
 from shared.llm import (
     DEFAULT_MODEL,
+    INTERACTIVE_ATTEMPTS,
     GeminiGenerator,
     LLMProvider,
     generate_object_with_retry,
@@ -420,10 +421,12 @@ def build_memory_system_from_env(*, use_legacy_gemini_model=False, service=False
             get_db_connection,
             embedding_client=embedding,
             model=provider.model,
-            recall_config=RecallConfig.from_env(),
+            recall_config=replace(RecallConfig.from_env(), rerank_fallback=service),
             provider=provider,
             **settings,
         )
+        if service:  # an agent is waiting, and recalls share one lock
+            system.recaller.embedder.attempts = INTERACTIVE_ATTEMPTS
         startup.pop_all()
     return system, (generation, embedding)
 

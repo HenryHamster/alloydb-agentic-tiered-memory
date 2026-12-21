@@ -233,6 +233,8 @@ class TieredMemoryProvider(MemoryProvider):
         session = session_id or self._session_id
         turn = {
             "session_id": session,
+            "url": self._url,
+            "memory": self._memory,
             "turn": {
                 "id": f"{session}:{uuid.uuid4().hex[:12]}",
                 "user": user_content,
@@ -242,9 +244,16 @@ class TieredMemoryProvider(MemoryProvider):
         }
         with self._pending_locked():
             batch = self._read_pending() + [turn]
-            unsent = []
-            for session_key in dict.fromkeys(item["session_id"] for item in batch):
-                group = [item for item in batch if item["session_id"] == session_key]
+            # Turns spooled for another memory wait until Hermes is connected to it again.
+            target = (self._url, self._memory)
+            here = [
+                item
+                for item in batch
+                if (item.get("url", self._url), item.get("memory", self._memory)) == target
+            ]
+            unsent = [item for item in batch if item not in here]
+            for session_key in dict.fromkeys(item["session_id"] for item in here):
+                group = [item for item in here if item["session_id"] == session_key]
                 unsent += self._send(session_key, group)
             self._write_pending(unsent[-MAX_PENDING:])
 
