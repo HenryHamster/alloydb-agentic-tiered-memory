@@ -4,14 +4,14 @@
     "name": "HenryHamster"
   },
   "metadata": {
-    "description": "Tiered long-term memory for agents on AlloyDB and Valkey."
+    "description": "Tiered long-term memory for agents on AlloyDB Omni."
   },
   "plugins": [
     {
       "name": "tiered-memory",
       "source": "./",
-      "description": "Long-term agent memory on AlloyDB and Valkey: retain facts from each conversation and recall them in later sessions.",
-      "version": "0.1.0"
+      "description": "Long-term memory shared across sessions and agents: saves each conversation turn to a local memory service (AlloyDB Omni) and gives Claude a recall tool.",
+      "version": "0.2.0"
     }
   ]
 }

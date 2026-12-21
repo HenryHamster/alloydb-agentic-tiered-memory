@@ -32,7 +32,15 @@ from retain.models import (
 from retain.temporal import parse_fact_timestamp, resolve_relative_dates
 from retain.wording import is_acknowledgement
 from shared.chunking import chunk_spans
-from shared.llm import DEFAULT_MODEL, generate_json
+from shared.llm import (
+    DEFAULT_MODEL,
+    RETRY_ATTEMPTS,
+    GeminiGenerator,
+    InvalidResponse,
+    LLMProvider,
+    RefusedResponse,
+    generate_json_with_retry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,24 +156,6 @@ _ROW_FIELDS = frozenset(_SCHEMA["items"]["properties"])
 _ROW_REQUIRED = frozenset(_SCHEMA["items"]["required"])
 
 
-_BLOCK_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY"}
-
-
-def _block_reason(response):
-    """Why Gemini refused the request instead of answering, or None when it answered."""
-    reason = getattr(getattr(response, "prompt_feedback", None), "block_reason", None)
-    name = getattr(reason, "name", reason)
-    if isinstance(name, str) and name not in ("", "BLOCKED_REASON_UNSPECIFIED"):
-        return name
-    candidates = getattr(response, "candidates", None)
-    for candidate in candidates if isinstance(candidates, (list, tuple)) else []:
-        finish = getattr(candidate, "finish_reason", None)
-        name = getattr(finish, "name", finish)
-        if isinstance(name, str) and name in _BLOCK_REASONS:
-            return name
-    return None
-
-
 class GeminiFactExtractor:
     """Extract structured facts and validate every citation against its source chunk.
 
@@ -187,11 +177,13 @@ class GeminiFactExtractor:
         keep_unrecorded_user_messages: bool = True,
         tool_result_facts: bool = False,
         link_rounds: bool = False,
+        provider: LLMProvider | None = None,
     ):
         if max_request_chars <= 0 or context_chars < 0:
             raise ValueError("Extraction character limits must be positive")
         self.client = client
         self.model = model
+        self._provider = provider
         self.max_request_chars = max_request_chars
         self.context_chars = context_chars
         self.source_dates_known = source_dates_known
@@ -209,7 +201,7 @@ class GeminiFactExtractor:
         if not chunks:
             return []
         if any(not isinstance(chunk, Chunk) for chunk in chunks):
-            raise ValueError("Gemini extraction requires Chunk records")
+            raise ValueError("Fact extraction requires Chunk records")
         if len({chunk.chunk_id for chunk in chunks}) != len(chunks):
             raise ValueError("Chunk IDs must be unique")
 
@@ -258,13 +250,13 @@ class GeminiFactExtractor:
             try:
                 fact = _parse_row(row, index, chunks, source_dates_known=self.source_dates_known)
             except (KeyError, TypeError, ValueError) as error:
-                logger.warning("Discarding invalid Gemini fact row: %s", error)
+                logger.warning("Discarding invalid fact row: %s", error)
                 rejected[str(error)[:60]] += 1
                 continue
             keys[index] = first_key + len(parsed)
             parsed.append(fact)
         if rows and not parsed:
-            logger.warning("Gemini returned no valid facts in a nonempty response")
+            logger.warning("Model returned no valid facts in a nonempty response")
 
         documents = {chunk.chunk_id: chunk.document for chunk in chunks}
         facts = []
@@ -279,34 +271,40 @@ class GeminiFactExtractor:
         return facts
 
     def _extract_request(self, chunks, context):
-        """The response's rows, [] when Gemini blocked the request."""
         prompt = self._prompt + _request_source(chunks, context, self.source_dates_known)
-        response = generate_json(self.client, self.model, prompt, _SCHEMA, self.thinking_level)
-        reason = _block_reason(response)
-        if reason:
+        provider = self._provider
+        if provider is None:
+            provider = GeminiGenerator(self.client, model=self.model)
+        try:
+            rows = generate_json_with_retry(
+                provider,
+                prompt,
+                _SCHEMA,
+                attempts=RETRY_ATTEMPTS,
+                thinking_level=self.thinking_level,
+            )
+        except RefusedResponse as error:
             # A blocked request stays blocked on retry. Its user messages are still kept
             # verbatim when keep_unrecorded_user_messages is on.
             with self._blocked_lock:
-                self.blocked[reason] += 1
+                self.blocked[error.reason] += 1
                 total = sum(self.blocked.values())
             logger.warning(
-                "Gemini blocked a fact request (%s) for chunks %s; it yields no facts "
+                "Model blocked a fact request (%s) for chunks %s; it yields no facts "
                 "(%d blocked so far)",
-                reason,
+                error.reason,
                 [chunk.chunk_id for chunk in chunks],
                 total,
             )
             return []
-        if not isinstance(getattr(response, "text", None), str):
-            raise ValueError("Gemini returned no structured fact response")
-        try:
-            rows = json.loads(response.text)
-        except (TypeError, json.JSONDecodeError) as error:
-            raise ValueError("Gemini returned malformed JSON") from error
+        except InvalidResponse as error:
+            if error.kind == "empty":
+                raise ValueError("Model returned no structured fact response") from error
+            raise
         if not isinstance(rows, list):
-            raise ValueError("Gemini response must be a fact array")
+            raise ValueError("Model response must be a fact array")
         if any(not isinstance(row, dict) for row in rows):
-            logger.warning("Discarding non-object Gemini fact rows")
+            logger.warning("Discarding non-object fact rows")
         # Non-objects stay in place (and fail parsing) so caused_by indexes stay aligned.
         return rows
 
@@ -376,7 +374,7 @@ def _pack_chunks(chunks, context_chars, limit, prefix=_PROMPT % "", dates_known=
             added = len(prefix) + len(_request_source([chunk], context, dates_known))
             used = 0
             if added > limit:
-                raise ValueError("Chunk and context exceed Gemini request character limit")
+                raise ValueError("Chunk and context exceed the extraction request character limit")
         current.append(chunk)
         used += added
         date = chunk.document.occurred_at
@@ -450,7 +448,7 @@ def _locate_evidence(text, quote):
 def _parse_row(row, key, chunks, *, source_dates_known=True):
     """One response row as an ExtractedFact keyed by its response index; raises on bad rows."""
     if not isinstance(row, dict) or not _ROW_REQUIRED <= set(row) <= _ROW_FIELDS:
-        raise ValueError("Gemini fact fields do not match the extraction schema")
+        raise ValueError("Fact fields do not match the extraction schema")
     row = {**_ROW_DEFAULTS, **row}
     index = row["chunk"]
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(chunks):
@@ -519,3 +517,25 @@ def _parse_row(row, key, chunks, *, source_dates_known=True):
         caused_by=tuple(row["caused_by"]),
         updates=row["updates"],
     )
+
+
+class SessionFactsAsProject:
+    """Wrap a FactExtractor so facts it tags session-visible are stored project-visible.
+
+    Retain keeps each conversation as its own session, but a long-term memory is read from other
+    sessions (the memory service recalls across all of a memory's sessions; the benchmark asks
+    from a fresh one), where a session-visible fact could never be recalled."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def extract(self, chunks):
+        return [
+            dataclasses.replace(fact, visibility=Visibility.PROJECT)
+            if fact.visibility == Visibility.SESSION
+            else fact
+            for fact in self.inner.extract(chunks)
+        ]

@@ -76,6 +76,7 @@ class Recaller:
         self.clock = clock
         self.reflect_store = reflect_store
         self.strict = strict
+        self.rerank_strict = strict and not config.rerank_fallback
 
     def recall(
         self,
@@ -90,14 +91,18 @@ class Recaller:
         include_invalid: bool = False,
         decompose: bool = True,
         exclude_episode_ids: Sequence[str] = (),
+        plan: QueryPlan | None = None,
     ) -> RecallResult:
         """Finds stored evidence for `query` that `scope` may read.
 
         min_relevance applies to reranker scores only; fused ranks are not calibrated
         relevance, so unreranked results are never abstained on score.
 
-        exclude_episode_ids are rounds the caller already shows verbatim (the Valkey sliding
-        window); memories drawn from them are dropped before reranking.
+        exclude_episode_ids are rounds the caller already shows verbatim; memories drawn
+        from them are dropped before reranking.
+
+        `plan` is a query analysis the calling agent already did (see query.agent_plan): its
+        sub-queries, date window and list flag are used as given and no model is called.
         """
         # Normalise inputs and fix the reference time; depth sets the candidate pool size.
         depth = RecallDepth.parse(depth)
@@ -117,15 +122,16 @@ class Recaller:
 
         # Resolve "last week"-style phrases to a date window and split compound questions.
         with tracer.stage("analyze_query") as stage:
-            plan = analyze_query(
-                query,
-                as_of,
-                temporal_window,
-                decompose,
-                self.generate,
-                config.max_sub_queries,
-                strict=self.strict,
-            )
+            if plan is None:
+                plan = analyze_query(
+                    query,
+                    as_of,
+                    temporal_window,
+                    decompose,
+                    self.generate,
+                    config.max_sub_queries,
+                    strict=self.strict,
+                )
             stage.count = len(plan.sub_queries)
             stage.detail = {
                 "window_source": plan.window_source,
@@ -201,7 +207,7 @@ class Recaller:
                     self.reranker,
                     config.rerank_pool,
                     config.rerank_top,
-                    strict=self.strict,
+                    strict=self.rerank_strict,
                 )
                 stage.count = len(ranked)
                 stage.detail = {"reranked": reranked}
@@ -308,7 +314,7 @@ class Recaller:
             return [], {"candidates": 0}
         n = len(candidates)
         ranked, reranked = rerank(
-            plan.sub_queries, candidates, self.reranker, n, n, strict=self.strict
+            plan.sub_queries, candidates, self.reranker, n, n, strict=self.rerank_strict
         )
         if not reranked:
             return [], {"candidates": n, "reranked": False}
@@ -410,7 +416,7 @@ class Recaller:
         ]
         n = len(candidates)
         ranked, reranked = rerank(
-            plan.sub_queries, candidates, self.reranker, n, n, strict=self.strict
+            plan.sub_queries, candidates, self.reranker, n, n, strict=self.rerank_strict
         )
         if not reranked:
             return []
@@ -429,27 +435,51 @@ _ASKS_DATE = re.compile(
 )
 
 
+RERANK_TIMEOUT_SECONDS = 5
+
+
 def build_recaller(
     conn_factory,
-    genai_client,
+    genai_client=None,
     *,
     embedding_client=None,
     reflect_store=None,
     strict: bool = False,
     config: RecallConfig = RecallConfig(),
+    generate: Generate | None = None,
+    analyze: bool = True,
 ):
-    """Production wiring: AlloyDB store, Retain's embedder, ai.rank() and Gemini."""
+    """Wire the SQL store, Google embeddings, the configured ranking mode and text generation.
+
+    analyze=False builds a Recaller that never calls a model: the calling agent supplies the
+    query analysis (query.agent_plan), and the rule-based date parser is the only fallback."""
     from recall.alloydb_store import AlloyDBRecallStore
     from recall.reranker import AlloyDBReranker
     from retain.embeddings import GeminiEmbedder
     from shared.llm import GeminiGenerator
 
+    if embedding_client is None:
+        embedding_client = genai_client
+    if embedding_client is None:
+        raise ValueError("Recall requires a Google embedding client")
+    if not analyze:
+        generate = None
+    elif generate is None:
+        if genai_client is None:
+            raise ValueError("Recall requires a text generator or a Gemini client")
+        generate = GeminiGenerator(genai_client)
+    reranker = None
+    if config.ranking == "ai.rank":
+        # A starting ranker can hang for a minute; a warm one answers in well under a second.
+        reranker = AlloyDBReranker(
+            conn_factory, timeout_seconds=RERANK_TIMEOUT_SECONDS if config.rerank_fallback else None
+        )
     return Recaller(
         store=AlloyDBRecallStore(conn_factory, reflect_enabled=reflect_store is not None),
         # Same model as the write path, so query and fact vectors are comparable.
-        embedder=GeminiEmbedder(embedding_client or genai_client),
-        reranker=AlloyDBReranker(conn_factory),
-        generate=GeminiGenerator(genai_client),
+        embedder=GeminiEmbedder(embedding_client),
+        reranker=reranker,
+        generate=generate,
         config=config,
         reflect_store=reflect_store,
         strict=strict,

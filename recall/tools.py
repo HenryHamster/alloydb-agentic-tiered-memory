@@ -59,7 +59,8 @@ def make_recall_tool_functions(
         """Returns the original conversation round a memory came from.
 
         Args:
-            episode_id: The source_episode_id of a search result.
+            episode_id: The source_episode_id of a search result, or the id of a recalled fact
+                or message.
         """
         episode = recaller.store.get_episode(scope, episode_id)
         return episode if episode is not None else {"error": "not_found", "episode_id": episode_id}

@@ -15,9 +15,8 @@ from unittest.mock import Mock
 import psycopg2
 import pytest
 from google.genai import types
-from test_offline import MemoryValkey
 
-from devtools import bootstrap, files
+from devtools import bootstrap, files, worker
 from devtools.bootstrap import extract_bundle
 from devtools.cache import (
     CachedConnection,
@@ -28,7 +27,7 @@ from devtools.cache import (
 )
 from devtools.cli import collect_archive
 from devtools.files import read_json, save_json
-from devtools.state import PrefixedValkey, RunSchema
+from devtools.state import RunSchema
 from devtools.worker import apply_retain_options, run_job, validate_retain_options
 from recall import InMemoryRecallStore, Recaller
 from reflect import Reflector
@@ -46,10 +45,82 @@ from retain.store import InMemoryRetainStore
 from shared.llm import GeminiGenerator, GeminiStructuredGenerator
 from tests.extraction_requests import sent_chunks
 from tiered_memory import TieredMemory, build_memory_system
-from valkey_buffer import SessionBuffer
 
 SOURCE = Path(__file__).resolve().parents[1]
 DSN = os.environ.get("DEV_TEST_DSN")
+
+
+def test_worker_local_uses_environment_and_adc(tmp_path, monkeypatch):
+    from google import genai
+
+    job_file = tmp_path / "local-job.json"
+    save_json(job_file, {"config": {"project": "ignored-job-project"}})
+    monkeypatch.setenv("PROJECT_ID", "local-vertex-project")
+    monkeypatch.setenv("REGION", "us-east1")
+    monkeypatch.setenv("GENAI_LOCATION", "global")
+    client = Mock()
+    run = Mock(return_value={"status": "completed"})
+    monkeypatch.setattr(genai, "Client", client)
+    monkeypatch.setattr(worker, "run_job", run)
+
+    assert (
+        worker.main(
+            [
+                "--local",
+                "--job",
+                str(job_file),
+                "--cache",
+                str(tmp_path / "cache"),
+                "--output",
+                str(tmp_path / "output"),
+            ]
+        )
+        == 0
+    )
+
+    assert run.call_args.args[0]["config"]["project"] == "local-vertex-project"
+    factory = run.call_args.kwargs["backend_factory"]
+    assert factory.func is worker.CloudBackend and factory.keywords == {"local": True}
+    assert [call.kwargs["location"] for call in client.call_args_list] == ["global", "us-east1"]
+    assert all(call.kwargs["credentials"] is None for call in client.call_args_list)
+
+
+def test_replay_uses_the_legacy_gemini_observation_correction_after_max_tokens(tmp_path):
+    correction = (
+        "The previous response failed validation: Gemini returned malformed observation JSON. "
+        "Return a corrected response; do not drop any input IDs for a nonempty summary.\n"
+    )
+    upstream = Mock()
+    call = upstream.models.generate_content
+    call.side_effect = [
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    finish_reason="MAX_TOKENS",
+                    content=types.Content(parts=[types.Part(text='{"summary":')]),
+                )
+            ]
+        ),
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    finish_reason="STOP",
+                    content=types.Content(parts=[types.Part(text='{"summary":"","fact_ids":[]}')]),
+                )
+            ]
+        ),
+    ]
+    cache = RequestCache(tmp_path / "cache", Usage(tmp_path / "receipts"))
+    client = SimpleNamespace(models=CachedModels(upstream, None, cache))
+    builder = GeminiObservationBuilder(client, Mock(), Mock())
+    assert builder._summarize([]) is None
+    first, second = [request.kwargs["contents"] for request in call.call_args_list]
+    assert second == correction + first
+
+    cache.mode = "replay"
+    assert builder._summarize([]) is None
+    assert call.call_count == 2
+    assert len(cache.usage.hits) == 2
 
 
 class FixtureModels:
@@ -163,9 +234,6 @@ class MemoryBackend:
         self.cache, self.models, self.clock = cache, models, clock
         self.retain = config.get("retain", {})
         self.schemas = []
-        storage = MemoryValkey()
-        storage.close = lambda: None
-        self.valkey = PrefixedValkey(storage, run_id)
 
     def schema(self):
         schema = MemorySchema()
@@ -218,13 +286,11 @@ class MemoryBackend:
             retainer=retainer,
             reflector=reflector,
             recaller=recaller,
-            buffer=SessionBuffer(self.valkey, generate, strict=True),
             generate=generate,
         )
 
     def close(self):
-        self.valkey.close()
-        assert not self.valkey.client.values
+        pass
         assert not any(s.created for s in self.schemas)
 
 
@@ -477,7 +543,7 @@ def execute(tmp_path, request, output="run", fixture=None, source=SOURCE):
 def test_changed_retain_source_reexecutes_pipeline_but_reuses_identical_provider_requests(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    for name in ("tiered_memory.py", "valkey_buffer.py"):
+    for name in ("tiered_memory.py",):
         (source / name).write_text("source version 1")
     first, fixture = execute(tmp_path, job(), source=source)
     assert first["status"] == "completed"
@@ -523,7 +589,6 @@ class PostgresBackend:
         client = SimpleNamespace(models=self.models)
         system = build_memory_system(
             lambda: CachedConnection(schema.connection(), self.cache),
-            MemoryValkey(),
             client,
             client,
         )

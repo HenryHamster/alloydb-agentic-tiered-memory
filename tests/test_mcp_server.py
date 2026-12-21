@@ -1,13 +1,18 @@
 """Offline checks for the MCP server: scope from env, lazy build, tool wiring."""
 
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("mcp")
 
-from mcp_server import MemoryService, create_server, scope_from_env  # noqa: E402
+from recall_fixtures import NOW, Memories, embed  # noqa: E402
+
+from mcp_server import MemoryService, build_from_env, create_server, scope_from_env  # noqa: E402
+from recall.reranker import AlloyDBReranker  # noqa: E402
 from retain import Scope  # noqa: E402
 
 SCOPE = Scope("alice", "demo", "s1")
@@ -123,3 +128,98 @@ def test_missing_configuration_is_a_tool_error_not_a_crash():
     server = create_server(MemoryService(SCOPE, build))
     with pytest.raises(Exception, match="PROJECT_ID"):
         asyncio.run(server.call_tool("recall_context", {"query": "x"}))
+
+
+@pytest.mark.parametrize("ranking", [None, "rrf"])
+def test_backend_ranking_is_explicit(monkeypatch, ranking):
+    from google import genai
+
+    monkeypatch.setenv("PROJECT_ID", "test-project")
+    if ranking is None:
+        monkeypatch.delenv("MEMORY_RANKING", raising=False)
+    else:
+        monkeypatch.setenv("MEMORY_RANKING", ranking)
+    monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace(close=lambda: None))
+
+    system, _ = build_from_env()
+    try:
+        memories = Memories()
+        memories.fact("The club picked Inception.", scope=SCOPE)
+        recaller = system.recaller
+        recaller.store = memories.store
+        recaller.embedder = embed
+        recaller.clock = lambda: NOW
+        recaller.reflect_store = None
+
+        def rank_unavailable(*args):
+            raise RuntimeError("ai.rank unavailable")
+
+        monkeypatch.setattr(AlloyDBReranker, "_fetch", rank_unavailable)
+        if ranking is None:
+            assert isinstance(recaller.reranker, AlloyDBReranker)
+            with pytest.raises(RuntimeError, match="ai.rank unavailable"):
+                recaller.recall(SCOPE, "Inception", decompose=False)
+        else:
+            assert recaller.reranker is None
+            result = recaller.recall(SCOPE, "Inception", decompose=False)
+            assert "Inception" in result.context
+    finally:
+        system.close()
+
+
+def test_the_memory_service_recalls_while_the_ranking_model_is_down(monkeypatch):
+    from google import genai
+
+    from memory_service.core import MemoryService
+    from tiered_memory import build_memory_system_from_env
+
+    monkeypatch.setenv("PROJECT_ID", "test-project")
+    monkeypatch.delenv("MEMORY_RANKING", raising=False)
+    monkeypatch.setattr(genai, "Client", lambda **settings: SimpleNamespace(close=lambda: None))
+
+    calls = []
+
+    def rank_unavailable(*args):
+        calls.append(args)
+        raise RuntimeError("ai.rank unavailable")
+
+    monkeypatch.setattr(AlloyDBReranker, "_fetch", rank_unavailable)
+    system, _ = build_memory_system_from_env(service=True)
+    assert system.recaller.embedder.attempts < system.retainer.embedder.attempts
+    memories = Memories()
+    memories.fact("The club picked Inception.", scope=Scope("club", "club", "s"))
+    system.recaller.store = memories.store
+    system.recaller.embedder = embed
+    system.recaller.reflect_store = None
+    service = MemoryService(None, lambda: system)
+    monkeypatch.setattr(service, "_exists", lambda name: True)
+    found = service.recall("club", "Inception")
+    assert "Inception" in found["context"]
+    assert found["warnings"] == ["the ranking model is unavailable; results are in search order"]
+    service.recall("club", "Inception")
+    assert len(calls) == 1  # not asked again right after a failure
+    system.recaller.reranker._paused_until = 0.0
+    service.recall("club", "Inception")
+    assert len(calls) == 2
+
+
+def test_a_hanging_ranking_model_is_cut_off():
+    release = threading.Event()
+    reranker = AlloyDBReranker(None, timeout_seconds=0.05)
+    reranker._fetch = lambda *args: release.wait(10) and []
+    started = time.monotonic()
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="ai.rank failed"):
+                reranker("q", ["text"])
+        assert time.monotonic() - started < 5
+    finally:
+        release.set()
+
+
+def test_invalid_ranking_is_a_configuration_error(monkeypatch):
+    monkeypatch.setenv("PROJECT_ID", "test-project")
+    monkeypatch.setenv("MEMORY_RANKING", "auto")
+
+    with pytest.raises(ValueError, match="MEMORY_RANKING"):
+        build_from_env()

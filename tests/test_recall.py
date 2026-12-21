@@ -542,6 +542,10 @@ def test_get_episode_returns_the_original_round_only_to_its_owner(memories):
     episode = mine["get_episode"]("round-7")
     assert "nightly backups" in episode["messages"][0]["text"]
     assert theirs["get_episode"]("round-7")["error"] == "not_found"
+    # The ids recall prints lead to the round too.
+    (fact_id,) = memories.store.retain_store.facts
+    assert mine["get_episode"](fact_id) == episode
+    assert theirs["get_episode"](fact_id)["error"] == "not_found"
 
 
 def test_observations_lead_back_to_their_supporting_facts(memories):

@@ -12,25 +12,32 @@ EMBEDDING_DIMENSIONS = 768
 class GeminiEmbedder:
     """Call text-embedding-005 in bounded batches and validate each returned vector."""
 
-    def __init__(self, client, *, model: str = "text-embedding-005", batch_size: int = 100):
+    def __init__(
+        self,
+        client,
+        *,
+        model: str = "text-embedding-005",
+        batch_size: int = 100,
+        attempts: int = RETRY_ATTEMPTS,
+    ):
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
         self.client = client
         self.model = model
         self.batch_size = batch_size
+        self.attempts = attempts
 
     def __call__(self, texts: Sequence[str]) -> list[list[float]]:
         texts = tuple(texts)
         if any(not isinstance(text, str) or not text.strip() for text in texts):
             raise ValueError("Embedding inputs must be nonempty strings")
         vectors = []
-        for start in range(0, len(texts), self.batch_size):
-            batch = list(texts[start : start + self.batch_size])
+        for batch in _batches(texts, self.batch_size):
             response = call_with_retry(
                 lambda batch=batch: self.client.models.embed_content(
-                    model=self.model, contents=batch
+                    model=self.model, contents=list(batch)
                 ),
-                RETRY_ATTEMPTS,
+                self.attempts,
             )
             embeddings = getattr(response, "embeddings", None)
             if not isinstance(embeddings, (list, tuple)) or len(embeddings) != len(batch):
@@ -51,6 +58,23 @@ def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     """Cosine similarity; 0.0 when either vector is zero."""
     norm = math.sqrt(sum(x * x for x in left) * sum(y * y for y in right))
     return sum(x * y for x, y in zip(left, right, strict=True)) / norm if norm else 0.0
+
+
+# text-embedding-005 rejects a request over 20,000 input tokens in total; code and logs can run
+# near 2 characters per token, so cap each request's characters well below that.
+MAX_BATCH_CHARS = 30_000
+
+
+def _batches(texts, batch_size):
+    batch, chars = [], 0
+    for text in texts:
+        if batch and (len(batch) == batch_size or chars + len(text) > MAX_BATCH_CHARS):
+            yield tuple(batch)
+            batch, chars = [], 0
+        batch.append(text)
+        chars += len(text)
+    if batch:
+        yield tuple(batch)
 
 
 def _validate_vector(values):

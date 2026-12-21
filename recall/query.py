@@ -53,7 +53,15 @@ def _months_ago(now: datetime, months: int) -> datetime:
 
 
 def parse_time_phrase(text: str, now: datetime) -> TimeWindow | None:
-    """Resolves common relative time phrases without an LLM; returns None when none match."""
+    """Resolves common relative time phrases without an LLM; returns None when none match or
+    the dates fall outside the calendar ("last 3000 years")."""
+    try:
+        return _time_phrase_window(text, now)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _time_phrase_window(text: str, now: datetime) -> TimeWindow | None:
     now = as_aware(now)
     tz = now.tzinfo
     lowered = text.lower()
@@ -126,6 +134,8 @@ def parse_time_range(text: str | None, now: datetime) -> TimeWindow | None:
     tz = as_aware(now).tzinfo
     start = as_aware(datetime.fromisoformat(start_text), tz)
     end = as_aware(datetime.fromisoformat(end_text), tz)
+    # Agents write "no end" as 9999-12-31, which has no next day.
+    end = min(end, datetime(2200, 1, 1, tzinfo=tz))
     if len(end_text) == 10:  # a bare date includes that whole day
         end += timedelta(days=1)
     return TimeWindow(start, end)
@@ -254,3 +264,47 @@ def analyze_query(
             raise
         logger.warning("Query analysis fell back to the original query: %s", e)
     return plan
+
+
+def agent_plan(
+    query: str,
+    query_time: datetime,
+    *,
+    queries: list[str] | None = None,
+    time_range: str | None = None,
+    entities: list[str] | None = None,
+    wants_list: bool = False,
+    refers_back: bool = False,
+    max_sub_queries: int = 4,
+) -> tuple[QueryPlan, list[str]]:
+    """A QueryPlan from analysis the calling agent already did; no model call.
+
+    `query` comes first, then up to `max_sub_queries` of the agent's `queries`, then one query
+    naming the `entities` (it feeds the entity channel). `time_range` takes "START/END" dates
+    (end inclusive) or a phrase; without one, the rule parser reads a phrase in `query`.
+    Returns the plan and warnings for arguments that were ignored.
+    """
+    warnings: list[str] = []
+    sub_queries, seen = [query], {query.strip().lower()}
+    extra = [str(q).strip() for q in queries or [] if str(q).strip()][:max_sub_queries]
+    names = [str(e).strip() for e in entities or [] if str(e).strip()]
+    if names:
+        extra.append(" ".join(names))
+    for text in extra:
+        if text.lower() not in seen:
+            seen.add(text.lower())
+            sub_queries.append(text)
+    plan = QueryPlan(sub_queries=sub_queries, window=None, refers_back=bool(refers_back),
+                     wants_list=bool(wants_list))  # fmt: skip
+    if time_range and time_range.strip():
+        try:
+            plan.window = parse_time_range(time_range, query_time)
+        except ValueError as error:
+            warnings.append(f"time_range ignored: {error}")
+        if plan.window is None and not warnings:
+            warnings.append(f"time_range ignored: could not resolve {time_range!r}")
+        plan.window_source = "explicit" if plan.window else None
+    if plan.window is None:
+        plan.window = parse_time_phrase(query, query_time)
+        plan.window_source = "rules" if plan.window else plan.window_source
+    return plan, warnings

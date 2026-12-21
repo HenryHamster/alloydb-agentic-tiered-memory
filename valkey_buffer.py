@@ -2,8 +2,8 @@
 
 When a session passes `trigger_limit` rounds, the oldest rounds are summarized into the rolling
 summary and only then trimmed, leaving the last `window_size` rounds verbatim. Every round gets a
-round_id; turn_context.py passes the window's round IDs to recall() so long-term memories that
-restate turns still in the window are skipped.
+round_id; callers can pass the window's round IDs to recall() so long-term memories that restate
+turns still in the window are skipped.
 
 If Valkey is unreachable, turns go to an in-process fallback with the same behaviour.
 """

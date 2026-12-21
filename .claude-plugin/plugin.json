@@ -1,28 +1,22 @@
 {
   "name": "tiered-memory",
-  "version": "0.1.0",
-  "description": "Long-term agent memory on AlloyDB and Valkey: retain facts from each conversation and recall them in later sessions.",
+  "version": "0.2.0",
+  "description": "Long-term memory shared across sessions and agents: saves each conversation turn to a local memory service (AlloyDB Omni) and gives Claude a recall tool.",
   "author": {
     "name": "HenryHamster"
   },
   "homepage": "https://github.com/HenryHamster/alloydb-agentic-tiered-memory",
   "repository": "https://github.com/HenryHamster/alloydb-agentic-tiered-memory",
   "license": "Apache-2.0",
-  "keywords": ["memory", "alloydb", "valkey", "rag", "mcp"],
+  "keywords": ["memory", "alloydb", "rag", "mcp"],
   "mcpServers": {
-    "tiered-memory": {
-      "command": "uv",
-      "args": [
-        "run",
-        "--quiet",
-        "--directory",
-        "${CLAUDE_PLUGIN_ROOT}",
-        "--extra",
-        "mcp",
-        "python",
-        "-m",
-        "mcp_server"
-      ]
+    "memory": {
+      "type": "http",
+      "url": "${MEMORY_SERVICE_URL}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MEMORY_SERVICE_TOKEN}",
+        "X-Memory-Name": "${MEMORY_NAME}"
+      }
     }
   }
 }

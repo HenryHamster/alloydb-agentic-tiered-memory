@@ -1,0 +1,6 @@
+name: tiered_memory
+version: 0.2.0
+description: "Tiered long-term memory on a local AlloyDB Omni memory service, shared with your other agents."
+pip_dependencies: []
+requires_env:
+  - MEMORY_SERVICE_TOKEN

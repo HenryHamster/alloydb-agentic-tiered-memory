@@ -39,6 +39,7 @@ from retain.models import (
 )
 from retain.observations import ObservationBuilder
 from retain.store import RetainStore
+from shared.llm import DEFAULT_MODEL, LLMProvider
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +120,9 @@ class Retainer:
             Message(Speaker.USER, user_msg, at, user_name),
             Message(Speaker.ASSISTANT, ai_msg, at, assistant_name),
         ]
-        return self.retain(scope, messages, episode_id=episode_id)
+        # A reply to a background task has no user text: store one message, not a blank one.
+        spoken = [message for message in messages if message.text.strip()]
+        return self.retain(scope, spoken or messages, episode_id=episode_id)
 
     def retain(
         self, scope: Scope, messages: Sequence[Message], *, episode_id: str | None = None
@@ -279,6 +282,16 @@ class Retainer:
         except Exception:
             # The round is already stored; maintenance retries after the next N rounds.
             logger.warning("Retain maintenance failed for %s", scope, exc_info=True)
+
+    def rounds_since_maintenance(self, scope: Scope) -> int:
+        """Rounds retained for `scope` since its last maintenance run (in this process)."""
+        return self._rounds_since_maintenance.get(scope, 0)
+
+    def flush_maintenance(self, scope: Scope) -> list[Observation]:
+        """Run the pending maintenance for `scope` now (e.g. when its session went idle before
+        reaching maintenance_every rounds) and restart its count."""
+        self._rounds_since_maintenance.pop(scope, None)
+        return self.consolidate(scope)
 
     def consolidate(self, reader: Scope) -> list[Observation]:
         """Build or refresh the observations `reader` can see; a no-op without a builder.
@@ -519,9 +532,24 @@ def _apply_decisions(facts, decisions):
 
 
 def build_retainer(
-    conn_factory, genai_client, *, embedding_client=None, config: RetainConfig = RetainConfig()
+    conn_factory,
+    genai_client=None,
+    *,
+    embedding_client=None,
+    config: RetainConfig = RetainConfig(),
+    model: str = DEFAULT_MODEL,
+    provider: LLMProvider | None = None,
+    conversation_only: bool = False,
+    maintenance_provider: LLMProvider | None = None,
+    maintenance_thinking: str | None = "low",
+    max_observation_groups: int | None = None,
 ):
-    """Production wiring for AlloyDB storage and Gemini stages."""
+    """Wire AlloyDB, Google embeddings, and the selected generation provider.
+
+    conversation_only is for chat clients that send only user and assistant text (Claude
+    Code, Hermes): no tool-result facts or round links. maintenance_provider (a cheaper model)
+    builds observations, with `maintenance_thinking` and at most `max_observation_groups`
+    model calls per run."""
     from retain.alloydb_store import AlloyDBRetainStore
     from retain.embeddings import GeminiEmbedder
     from retain.entities import FuzzyEntityResolver
@@ -529,22 +557,38 @@ def build_retainer(
     from retain.linking import GeminiSupersedeClassifier, StoreLinker
     from retain.observations import GeminiObservationBuilder
 
+    if embedding_client is None:
+        embedding_client = genai_client
+    if embedding_client is None:
+        raise ValueError("Retain requires a Google embedding client")
+    if provider is None and genai_client is None:
+        raise ValueError("Retain requires a generation provider or a Gemini client")
     store = AlloyDBRetainStore(conn_factory)
-    embedder = GeminiEmbedder(embedding_client or genai_client)
+    embedder = GeminiEmbedder(embedding_client)
     return Retainer(
         store=store,
         # Low thinking; tool results are recorded by code, since low thinking tends to skip
         # them. Round links join each request, tool call, tool result and answer exactly.
         extractor=GeminiFactExtractor(
             genai_client,
+            model=model,
+            provider=provider,
             thinking_level="low",
-            tool_result_facts=True,
-            link_rounds=True,
+            tool_result_facts=not conversation_only,
+            link_rounds=not conversation_only,
         ),
         entity_resolver=FuzzyEntityResolver(store),
         embedder=embedder,
         linker=StoreLinker(store),
-        classifier=GeminiSupersedeClassifier(genai_client, store),
-        observation_builder=GeminiObservationBuilder(genai_client, store, embedder),
+        classifier=GeminiSupersedeClassifier(genai_client, store, model=model, provider=provider),
+        observation_builder=GeminiObservationBuilder(
+            genai_client,
+            store,
+            embedder,
+            model=getattr(maintenance_provider, "model", model),
+            provider=maintenance_provider or provider,
+            thinking_level=maintenance_thinking,
+            max_groups=max_observation_groups,
+        ),
         config=config,
     )

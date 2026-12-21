@@ -1,17 +1,21 @@
-"""Application composition for Retain, Recall, Reflect and the Valkey session window.
+"""Application composition for Retain, Recall and Reflect.
 
 Run `python -m tiered_memory --help` for the candidate terminal entry point.
 The original codelab entry points remain available for baseline comparisons.
 """
 
 import argparse
+import logging
 import os
 import time
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 
 from recall import build_recaller, make_recall_tools
 from recall.config import RecallConfig, RecallDepth
+from recall.models import RecallResult
 from reflect import build_reflector
 from reflect.models import ReflectTrigger
 from retain import RetainConfig, Scope, build_retainer
@@ -19,12 +23,15 @@ from retain.embeddings import GeminiEmbedder
 from retain.models import Message, Speaker
 from shared.llm import (
     DEFAULT_MODEL,
+    INTERACTIVE_ATTEMPTS,
     GeminiGenerator,
-    GeminiStructuredGenerator,
+    LLMProvider,
+    generate_object_with_retry,
     generate_with_retry,
 )
-from turn_context import TurnContext, build_turn_context
-from valkey_buffer import SessionBuffer
+from shared.providers import provider_from_env
+
+logger = logging.getLogger(__name__)
 
 # How to read memory when answering. Each rule comes from a LoCoMo answer that had the evidence
 # in memory and still went wrong: a similar event instead of the one asked about, a "usually
@@ -49,33 +56,75 @@ EXACT_VALUES_RULE = (
 )
 
 
+# Coding sessions produce very long assistant turns (up to 221K characters in one turn of the
+# phase-0 replay). Retain keeps the head, where the answer starts, and the tail, where the
+# summary of what was done usually is.
+ASSISTANT_CHARS = 4000
+USER_CHARS = 8000
+
+
+def cap_text(text: str, limit: int) -> str:
+    """At most about `limit` characters: the head and tail of `text` around a cut marker."""
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = int(limit * 0.6)
+    tail = limit - head
+    cut = len(text) - head - tail
+    return f"{text[:head].rstrip()}\n[... {cut} characters omitted ...]\n{text[-tail:].lstrip()}"
+
+
+@dataclass
+class MemoryContext:
+    """What recall found for one query, formatted for a prompt."""
+
+    recall: RecallResult | None
+
+    def format(self) -> str:
+        memories = self.recall.context if self.recall else ""
+        return f"[LONG-TERM MEMORY]\n{memories or 'No relevant long-term memories.'}"
+
+    def to_dict(self):
+        return {"recall": self.recall.to_dict() if self.recall else None}
+
+
 @dataclass
 class CandidateAnswer:
     text: str
     prompt: str
-    context: TurnContext
+    context: MemoryContext
     answer_seconds: float
     total_seconds: float
 
 
 class TieredMemory:
-    """One serial application session. Call finish_session at a session boundary.
+    """Retain, Recall and Reflect for one process; scope is passed on every call.
 
     Retention is synchronous here: a successful return means the new facts committed.
-    Scheduled maintenance can call maintain explicitly; this class creates no scheduler.
+    The calling client holds the live conversation, so there is no short-term session window.
     """
 
     def __init__(
-        self, *, retainer, recaller, reflector, buffer, generate, strict=True, reflect=False
+        self,
+        *,
+        retainer,
+        recaller,
+        reflector,
+        generate,
+        strict=True,
+        reflect=False,
+        assistant_chars=0,
+        user_chars=0,
     ):
         self.retainer = retainer
         self.recaller = recaller
         self.reflector = reflector
-        self.buffer = buffer
         self.generate = generate
         self.strict = strict
         # Reflect (fact merging and macro induction) is off for now; Retain observations still run.
         self.reflect_enabled = reflect
+        # 0 keeps the whole text (benchmarks); the service caps coding-session turns.
+        self.assistant_chars = assistant_chars
+        self.user_chars = user_chars
 
     def record_turn(
         self,
@@ -90,19 +139,17 @@ class TieredMemory:
     ):
         """Names are for conversations between people ("Caroline", "Melanie"): facts then name
         who said what. A named user is a person; a named assistant is one only when the
-        retainer's RetainConfig sets assistant_is_human."""
+        retainer's RetainConfig sets assistant_is_human. `episode_id` is the client's stable
+        id for the turn, so a repeated save stores nothing twice."""
         if not scope.session_id:
             raise ValueError("record_turn requires a session_id")
         at = timestamp or datetime.now(timezone.utc)
-        round_id = self.buffer.append(
-            scope.session_id, user_text, assistant_text, at, round_id=episode_id
-        )
         return self.retainer.retain_turn(
             scope,
-            user_text,
-            assistant_text,
+            cap_text(user_text, self.user_chars),
+            cap_text(assistant_text, self.assistant_chars),
             timestamp=at,
-            episode_id=round_id,
+            episode_id=episode_id,
             user_name=user_name,
             assistant_name=assistant_name,
         )
@@ -116,28 +163,21 @@ class TieredMemory:
 
         `sessions` holds (scope, rounds, episode_id) with rounds as (user_text,
         assistant_text, timestamp, user_name) tuples; `assistant_name` names the assistant
-        in every round. Long-term memory receives every round.
-        The session window gets only each session's last `window_size` rounds, which is what
-        it would hold after compaction; the older rounds are not summarized again, since they
-        are already in long-term memory."""
+        in every round."""
         episodes = []
         for scope, rounds, episode_id in sessions:
             if not scope.session_id:
                 raise ValueError("record_sessions requires a session_id")
             messages = []
-            recent = len(rounds) - self.buffer.window_size
-            for index, (user_text, assistant_text, at, user_name) in enumerate(rounds):
-                if index >= recent:
-                    self.buffer.append(
-                        scope.session_id,
-                        user_text,
-                        assistant_text,
-                        at,
-                        round_id=f"{episode_id}:{index}",
-                    )
+            for user_text, assistant_text, at, user_name in rounds:
                 messages += [
-                    Message(Speaker.USER, user_text, at, user_name),
-                    Message(Speaker.ASSISTANT, assistant_text, at, assistant_name),
+                    Message(Speaker.USER, cap_text(user_text, self.user_chars), at, user_name),
+                    Message(
+                        Speaker.ASSISTANT,
+                        cap_text(assistant_text, self.assistant_chars),
+                        at,
+                        assistant_name,
+                    ),
                 ]
             episodes.append((scope, messages, episode_id))
         return self.retainer.retain_many(episodes)
@@ -151,18 +191,20 @@ class TieredMemory:
         query_time=None,
         max_tokens=4096,
         depth=RecallDepth.LOW,
+        plan=None,
     ):
-        return build_turn_context(
-            self.buffer,
-            self.recaller,
-            scope,
-            query,
-            prev_session_id,
-            query_time,
-            max_tokens,
-            strict=self.strict,
-            depth=depth,
-        )
+        """Long-term memory for `query`. prev_session_id is accepted for older callers; the
+        client now carries the conversation itself."""
+        try:
+            result = self.recaller.recall(
+                scope, query, query_time=query_time, max_tokens=max_tokens, depth=depth, plan=plan
+            )
+        except Exception:
+            if self.strict:
+                raise
+            logger.warning("Recall failed; answering without long-term memory", exc_info=True)
+            result = None
+        return MemoryContext(result)
 
     def answer(
         self,
@@ -235,51 +277,158 @@ class TieredMemory:
 
 def build_memory_system(
     conn_factory,
-    valkey_client,
-    generation_client,
-    embedding_client,
+    generation_client=None,
+    embedding_client=None,
     *,
     model=DEFAULT_MODEL,
     strict=True,
     retain_config=RetainConfig(maintenance_every=0),
     recall_config=RecallConfig(),
     reflect=False,
+    provider: LLMProvider | None = None,
+    conversation_only=False,
+    maintenance_provider: LLMProvider | None = None,
+    maintenance_thinking: str | None = "low",
+    max_observation_groups: int | None = None,
+    analyze_queries=True,
+    assistant_chars=0,
+    user_chars=0,
 ):
-    """Uses migrations 004/005, separate generation/embedding endpoints and ai.rank.
+    """Uses migrations 004–006, separate model endpoints and configurable ranking.
 
-    Observation/Reflect maintenance happens explicitly at session boundaries, not every
-    N turns. This keeps maintenance timing deterministic for both the app and benchmark.
+    Defaults keep the benchmark behaviour: observations only at explicit session boundaries,
+    full turn text, model query analysis. build_service_memory (service settings) turns on
+    conversation-only Retain, capped turns, observations every N turns on a cheaper model,
+    and agent-supplied query analysis.
     """
+    if embedding_client is None:
+        raise ValueError("The memory system requires a separate Google embedding client")
+    if provider is None and generation_client is None:
+        raise ValueError("The memory system requires a generation provider or a Gemini client")
+    generation = (
+        provider if provider is not None else GeminiGenerator(generation_client, model=model)
+    )
+    generate = generation.generate_text
     embedder = GeminiEmbedder(embedding_client)
     reflector = build_reflector(
         conn_factory,
         embedder=embedder,
-        generate=GeminiStructuredGenerator(generation_client, model=model),
+        generate=partial(generate_object_with_retry, generation),
     )
     retainer = build_retainer(
-        conn_factory, generation_client, embedding_client=embedding_client, config=retain_config
-    )
-    for stage in (retainer.extractor, retainer.classifier, retainer.observation_builder):
-        stage.model = model
-    recaller = build_recaller(
         conn_factory,
         generation_client,
+        embedding_client=embedding_client,
+        config=retain_config,
+        model=model,
+        provider=provider,
+        conversation_only=conversation_only,
+        maintenance_provider=maintenance_provider,
+        maintenance_thinking=maintenance_thinking,
+        max_observation_groups=max_observation_groups,
+    )
+    recaller = build_recaller(
+        conn_factory,
         embedding_client=embedding_client,
         reflect_store=reflector.store,
         strict=strict,
         config=recall_config,
+        generate=generate,
+        analyze=analyze_queries,
     )
-    generate = GeminiGenerator(generation_client, model=model)
-    recaller.generate = generate
     return TieredMemory(
         retainer=retainer,
         recaller=recaller,
         reflector=reflector,
-        buffer=SessionBuffer(valkey_client, generate, strict=strict),
         generate=generate,
         strict=strict,
         reflect=reflect,
+        assistant_chars=assistant_chars,
+        user_chars=user_chars,
     )
+
+
+# Settings for chat clients (Claude Code, Hermes) talking to the memory service: store only the
+# conversation, cap long turns, build observations every 10 turns of a session on a cheaper model
+# with at most 8 summaries per run, and let the calling agent analyse its own recall queries.
+SERVICE_MAINTENANCE_EVERY = 10
+SERVICE_MAX_OBSERVATION_GROUPS = 8
+GEMINI_MAINTENANCE_MODEL = "gemini-3.5-flash-lite"
+
+
+def service_settings(maintenance_provider=None, maintenance_thinking="minimal"):
+    """Keyword arguments for build_memory_system that give the service behaviour."""
+    return dict(
+        conversation_only=True,
+        assistant_chars=ASSISTANT_CHARS,
+        user_chars=USER_CHARS,
+        retain_config=RetainConfig(maintenance_every=SERVICE_MAINTENANCE_EVERY),
+        maintenance_provider=maintenance_provider,
+        maintenance_thinking=maintenance_thinking,
+        max_observation_groups=SERVICE_MAX_OBSERVATION_GROUPS,
+        analyze_queries=False,
+    )
+
+
+def maintenance_provider_from_env(project, provider, generation_client, env=None):
+    """The cheaper model for observations: MEMORY_MAINTENANCE_MODEL from the same provider, or
+    gemini-3.5-flash-lite when the provider is Gemini. Returns (provider, thinking level)."""
+    env = os.environ if env is None else env
+    model = env.get("MEMORY_MAINTENANCE_MODEL", "").strip()
+    if isinstance(provider, GeminiGenerator):
+        return GeminiGenerator(generation_client, model=model or GEMINI_MAINTENANCE_MODEL), (
+            env.get("MEMORY_MAINTENANCE_THINKING", "minimal").strip() or None
+        )
+    if not model:
+        return None, "low"
+    return type(provider)(
+        generation_client, model=model, connection_error=provider.connection_error
+    ), "low"
+
+
+# Recall embeds the query while holding the recall lock, so a dead connection must fail fast.
+EMBEDDING_TIMEOUT_SECONDS = 60
+
+
+def build_memory_system_from_env(*, use_legacy_gemini_model=False, service=False):
+    """Share startup configuration between the CLI, MCP and the memory service (service=True
+    applies service_settings). The caller closes both SDKs."""
+    from google import genai
+
+    from db_clients import get_db_connection
+
+    project = os.getenv("PROJECT_ID", "").strip()
+    if not project:
+        raise RuntimeError("Set PROJECT_ID for AlloyDB and Google embeddings")
+    with ExitStack() as startup:
+        provider, generation = provider_from_env(
+            project, use_legacy_gemini_model=use_legacy_gemini_model
+        )
+        startup.callback(generation.close)
+        embedding = genai.Client(
+            vertexai=True,
+            project=project,
+            location=os.getenv("REGION", "us-east1"),
+            http_options={"timeout": EMBEDDING_TIMEOUT_SECONDS * 1000},  # milliseconds
+        )
+        startup.callback(embedding.close)
+        settings = {}
+        if service:
+            settings = service_settings(
+                *maintenance_provider_from_env(project, provider, generation)
+            )
+        system = build_memory_system(
+            get_db_connection,
+            embedding_client=embedding,
+            model=provider.model,
+            recall_config=replace(RecallConfig.from_env(), rerank_fallback=service),
+            provider=provider,
+            **settings,
+        )
+        if service:  # an agent is waiting, and recalls share one lock
+            system.recaller.embedder.attempts = INTERACTIVE_ATTEMPTS
+        startup.pop_all()
+    return system, (generation, embedding)
 
 
 def main(argv=None):
@@ -289,20 +438,12 @@ def main(argv=None):
     parser.add_argument("--session", required=True)
     parser.add_argument("--reflect-only", action="store_true")
     args = parser.parse_args(argv)
-    from google import genai
-
-    from db_clients import get_db_connection, get_valkey_client
-
-    project = os.environ["PROJECT_ID"]
-    generation = genai.Client(
-        vertexai=True, project=project, location=os.getenv("GENAI_LOCATION", "global")
-    )
-    embedding = genai.Client(
-        vertexai=True, project=project, location=os.getenv("REGION", "us-east1")
-    )
-    system = build_memory_system(get_db_connection, get_valkey_client(), generation, embedding)
     scope = Scope(args.user, args.project, args.session)
-    try:
+    system, clients = build_memory_system_from_env()
+    with ExitStack() as resources:
+        for client in clients:
+            resources.callback(client.close)
+        resources.callback(system.close)
         if args.reflect_only:
             system.maintain(scope)
             return
@@ -315,10 +456,6 @@ def main(argv=None):
                 break
             print(system.answer(scope, query).text)
         system.finish_session(scope)
-    finally:
-        system.close()
-        generation.close()
-        embedding.close()
 
 
 if __name__ == "__main__":

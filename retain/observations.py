@@ -1,6 +1,7 @@
 """Consolidate scoped fact groups into observations."""
 
 import json
+import logging
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -8,7 +9,18 @@ from typing import Protocol
 
 from retain.embeddings import embed_each
 from retain.models import ClaimType, Observation, Scope, Visibility, stable_id
-from shared.llm import DEFAULT_MODEL, generate_json
+from shared.llm import (
+    DEFAULT_MODEL,
+    RETRY_ATTEMPTS,
+    GeminiGenerator,
+    IncompleteResponse,
+    InvalidResponse,
+    LLMProvider,
+    RefusedResponse,
+    generate_json_with_retry,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class ObservationBuilder(Protocol):
@@ -34,6 +46,8 @@ class GeminiObservationBuilder:
         model=DEFAULT_MODEL,
         min_facts=3,
         thinking_level="low",
+        provider: LLMProvider | None = None,
+        max_groups: int | None = None,
     ):
         if min_facts < 2:
             raise ValueError("Observations require at least two supporting facts")
@@ -41,8 +55,19 @@ class GeminiObservationBuilder:
         self.store = store
         self.embedder = embedder
         self.model = model
+        self._provider = provider
+        # The validation messages are part of the existing Gemini correction prompt.
+        self._response_label = (
+            "Gemini" if provider is None or isinstance(provider, GeminiGenerator) else "Model"
+        )
         self.min_facts = min_facts
         self.thinking_level = thinking_level
+        # Model calls per consolidate run. Groups with the most new facts go first; the rest
+        # keep their current observation and wait for the next run. None is unbounded.
+        self.max_groups = max_groups
+        # With a budget: groups whose summary the model declined or got wrong twice, and the
+        # facts it saw. They wait for new facts instead of using up every run's budget.
+        self._unsummarized = {}
 
     def consolidate(
         self, reader: Scope, skip_entity_ids: frozenset[str] = frozenset()
@@ -69,7 +94,8 @@ class GeminiObservationBuilder:
         created = []  # new versions, embedded below in one call
         closing = {}
         active = set()
-        for group_key, group in sorted(groups.items(), key=lambda row: row[0][2]):
+        summaries = 0
+        for group_key, group in self._by_priority(groups, history):
             scope, visibility, entity_id = group_key
             facts = sorted(
                 {fact.fact_id: fact for fact in group}.values(), key=lambda fact: fact.fact_id
@@ -77,6 +103,13 @@ class GeminiObservationBuilder:
             if len(facts) < self.min_facts:
                 continue
             fact_ids = tuple(fact.fact_id for fact in facts)
+            if self._unsummarized.get(group_key) == fact_ids:
+                active.add(group_key)
+                continue
+            if self.max_groups is not None and summaries >= self.max_groups:
+                # Over budget: keep this group's current observation for the next run.
+                active.add(group_key)
+                continue
             versions = history.get(group_key, [])
             current = [observation for observation in versions if observation.valid_to is None]
             if len(current) > 1:
@@ -88,12 +121,24 @@ class GeminiObservationBuilder:
             added = (
                 [] if previous is None else [f for f in facts if f.fact_id not in previous.fact_ids]
             )
-            if added and set(previous.fact_ids) <= set(fact_ids):
-                # Only new facts: update the previous summary instead of re-reading every fact.
-                summary = self._summarize(added, previous=previous.text)
-            else:
-                summary = self._summarize(facts)
+            summaries += 1
+            try:
+                if added and set(previous.fact_ids) <= set(fact_ids):
+                    # Only new facts: update the previous summary instead of re-reading all.
+                    summary = self._summarize(added, previous=previous.text)
+                else:
+                    summary = self._summarize(facts)
+            except (ValueError, RefusedResponse, IncompleteResponse) as error:
+                if self.max_groups is None:
+                    raise
+                # One bad summary must not discard the others in this run.
+                logger.warning("Skipping the observation for %s: %s", entity_id, error)
+                self._unsummarized[group_key] = fact_ids
+                active.add(group_key)
+                continue
             if summary is None:
+                if self.max_groups is not None:
+                    self._unsummarized[group_key] = fact_ids
                 if previous is not None:
                     closing[previous.observation_id] = _close_version(previous, now)
                 continue
@@ -134,6 +179,20 @@ class GeminiObservationBuilder:
             self.store.write_observations(written)
         return written
 
+    def _by_priority(self, groups, history):
+        """Fact groups in entity order; with a call budget, those with the most new facts first."""
+        ordered = sorted(groups.items(), key=lambda row: row[0][2])
+        if self.max_groups is None:
+            return ordered
+
+        def unseen(item):
+            key, group = item
+            current = [o for o in history.get(key, []) if o.valid_to is None]
+            known = set(current[0].fact_ids) if current else set()
+            return len({fact.fact_id for fact in group} - known)
+
+        return sorted(ordered, key=unseen, reverse=True)  # stable: ties keep entity order
+
     def _summarize(self, facts, previous=None):
         source = [
             {
@@ -167,11 +226,8 @@ class GeminiObservationBuilder:
         )
         retry_prompt = prompt
         for attempt in range(2):
-            response = generate_json(
-                self.client, self.model, retry_prompt, _SUMMARY_SCHEMA, self.thinking_level
-            )
             try:
-                return _parse_summary(response, facts)
+                return _parse_summary(self._generate(retry_prompt), facts, self._response_label)
             except ValueError as error:
                 if attempt:
                     raise
@@ -183,24 +239,44 @@ class GeminiObservationBuilder:
                 )
         raise AssertionError("unreachable")
 
+    def _generate(self, prompt):
+        provider = self._provider
+        if provider is None:
+            provider = GeminiGenerator(self.client, model=self.model)
+        try:
+            return generate_json_with_retry(
+                provider,
+                prompt,
+                _SUMMARY_SCHEMA,
+                attempts=RETRY_ATTEMPTS,
+                thinking_level=self.thinking_level,
+            )
+        except RefusedResponse as error:
+            if not isinstance(provider, GeminiGenerator):
+                raise
+            # Gemini historically corrected a blocked observation as a missing response.
+            raise ValueError("Gemini returned no observation") from error
+        except InvalidResponse as error:
+            descriptions = {
+                "empty": "no observation",
+                "malformed": "malformed observation JSON",
+                "shape": "invalid observation fields",
+            }
+            description = descriptions.get(error.kind, "invalid observation output")
+            raise ValueError(f"{self._response_label} returned {description}") from error
 
-def _parse_summary(response, facts):
+
+def _parse_summary(row, facts, label):
     """The validated summary text, or None when the model declined or only restated a fact."""
-    if not isinstance(getattr(response, "text", None), str):
-        raise ValueError("Gemini returned no observation")
-    try:
-        row = json.loads(response.text)
-    except (TypeError, json.JSONDecodeError) as error:
-        raise ValueError("Gemini returned malformed observation JSON") from error
     if not isinstance(row, dict) or set(row) != {"summary", "fact_ids"}:
-        raise ValueError("Gemini returned invalid observation fields")
+        raise ValueError(f"{label} returned invalid observation fields")
     summary, fact_ids = row["summary"], row["fact_ids"]
     if (
         not isinstance(summary, str)
         or not isinstance(fact_ids, list)
         or any(not isinstance(fact_id, str) for fact_id in fact_ids)
     ):
-        raise ValueError("Gemini returned invalid observation values")
+        raise ValueError(f"{label} returned invalid observation values")
     summary = summary.strip()
     if not summary and not fact_ids:
         return None
